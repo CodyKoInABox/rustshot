@@ -2,9 +2,6 @@
 targets = ["x86_64-pc-windows-msvc"]
 
 [advisories]
-ignore = [
-    { id = "RUSTSEC-2026-0192", reason = "ttf-parser is pulled in by fontdue; this is an unmaintained notice rather than a vulnerability, and no safe upgrade is available. Reassess or replace fontdue before the public 1.0 release." },
-]
 
 [licenses]
 confidence-threshold = 0.8
