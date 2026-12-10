@@ -7,7 +7,6 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use chrono::Local;
 use global_hotkey::{hotkey::HotKey, GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use rustshot::{
@@ -20,6 +19,7 @@ use rustshot::{
             current_cursor_position,
         },
         clipboard::copy_to_clipboard_with_owner,
+        clock::LocalTime,
         print::{print_frame, PrintOutcome},
     },
 };
@@ -168,7 +168,7 @@ fn unused_backup_path(path: &Path) -> PathBuf {
     if !backup.exists() {
         return backup;
     }
-    path.with_extension(format!("toml.bak.{}", Local::now().format("%Y%m%d-%H%M%S")))
+    path.with_extension(format!("toml.bak.{}", LocalTime::now().compact_seconds()))
 }
 
 /// Updates remembered editor choices, persisting them only when the file on
@@ -986,9 +986,7 @@ fn next_autosave_path(config: &Config) -> PathBuf {
 }
 
 fn screenshot_stem() -> String {
-    Local::now()
-        .format("Rustshot_%Y-%m-%d_%H-%M-%S_%3f")
-        .to_string()
+    format!("Rustshot_{}", LocalTime::now().file_name_millis())
 }
 
 fn ensure_extension(mut path: PathBuf, extension: &str) -> PathBuf {
@@ -1046,11 +1044,16 @@ mod tests {
         unused_backup_path, OutputFormat, SettingsCommitBackend,
     };
     use anyhow::{bail, Result};
-    use chrono::Local;
     use rustshot::config::{Config, EditorTool, RgbColor};
     use std::path::PathBuf;
 
     use crate::overlay::EditorPreferences;
+
+    fn unix_nanos() -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos())
+    }
 
     #[derive(Default)]
     struct FakeSettingsBackend {
@@ -1136,7 +1139,7 @@ mod tests {
         let directory = std::env::temp_dir().join(format!(
             "rustshot-app-test-{}-{}",
             std::process::id(),
-            Local::now().timestamp_nanos_opt().unwrap_or_default()
+            unix_nanos()
         ));
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("config.toml");
@@ -1183,7 +1186,7 @@ mod tests {
         let directory = std::env::temp_dir().join(format!(
             "rustshot-backup-test-{}-{}",
             std::process::id(),
-            Local::now().timestamp_nanos_opt().unwrap_or_default()
+            unix_nanos()
         ));
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("config.toml");
