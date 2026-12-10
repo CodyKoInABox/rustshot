@@ -26,5 +26,7 @@ warnings for application-level unsafe code, and isolated Windows FFI modules. Au
 support the native-code review boundary but do not replace it.
 
 `RUSTSEC-2026-0192` marks the transitive `ttf-parser 0.25.1` dependency as unmaintained. The
-dependency is reached through `fontdue 0.9.4`, has no reported vulnerability or safe upgrade, and
-is explicitly documented in `deny.toml`. The exception is limited to this maintenance advisory.
+dependency is reached through `fontdue 0.9.4`, and no vulnerability or safe upgrade is reported. The
+advisory check only fails on unmaintained crates that the project depends on directly, so no
+exception is needed in `deny.toml`; the dependency is tracked here and should be reassessed when
+`fontdue` is replaced or updated.

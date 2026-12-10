@@ -8,8 +8,10 @@ use std::{
     sync::Mutex,
 };
 
-use chrono::{Local, SecondsFormat};
-use rustshot::config::{config_path, Config};
+use rustshot::{
+    config::{config_path, Config},
+    platform::windows::clock::LocalTime,
+};
 
 const LOG_FILE_NAME: &str = "rustshot.log";
 const OLD_LOG_FILE_NAME: &str = "rustshot.old.log";
@@ -68,7 +70,7 @@ pub fn record(message: &str) {
 }
 
 fn append_line(path: &std::path::Path, message: &str) -> io::Result<()> {
-    let timestamp = Local::now().to_rfc3339_opts(SecondsFormat::Millis, false);
+    let timestamp = LocalTime::now().rfc3339_millis();
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     writeln!(file, "{timestamp} {message}")
 }
@@ -169,7 +171,7 @@ mod tests {
             "a recent error\n",
         );
 
-        assert!(report.contains("Version: 1.0.0"));
+        assert!(report.contains(concat!("Version: ", env!("CARGO_PKG_VERSION"))));
         assert!(report.contains("Configuration schema: 1"));
         assert!(report.contains("a recent error"));
     }
