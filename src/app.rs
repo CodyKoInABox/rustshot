@@ -980,7 +980,7 @@ fn show_error(title: &str, description: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        commit_settings, ensure_extension, explorer_path, output_format_from_path, OutputFormat,
+        commit_settings, ensure_extension, output_format_from_path, OutputFormat,
         SettingsCommitBackend,
     };
     use anyhow::{bail, Result};
@@ -1067,15 +1067,6 @@ mod tests {
     }
 
     #[test]
-    fn explorer_is_resolved_under_the_system_root() {
-        assert_eq!(
-            explorer_path(Some(r"C:\Windows".into())).unwrap(),
-            PathBuf::from(r"C:\Windows\explorer.exe")
-        );
-        assert!(explorer_path(None).is_err());
-    }
-
-    #[test]
     fn settings_commit_validates_before_side_effects() {
         let previous = Config::default();
         let mut invalid = previous.clone();
@@ -1157,5 +1148,14 @@ mod tests {
 
         assert!(description.contains("persistence failed"));
         assert!(description.contains("rollback failed"));
+    }
+
+    #[test]
+    fn explorer_is_resolved_under_the_system_root() {
+        assert_eq!(
+            super::explorer_path(Some(r"C:\Windows".into())).unwrap(),
+            PathBuf::from(r"C:\Windows\explorer.exe")
+        );
+        assert!(super::explorer_path(None).is_err());
     }
 }
