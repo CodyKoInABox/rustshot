@@ -45,6 +45,8 @@ internal Rust library crate.
 - The region overlay repaints only the area that changed while you drag a selection, and skips
   dimming pixels the editor immediately covers. Selection drag frames take about a third of the
   time at 4K.
+- The tray icon is decoded when RustShot is built instead of at every start, which also drops
+  the image-decoding code from the executable (120-250 KB smaller).
 
 ### Fixed
 
