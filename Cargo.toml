@@ -59,6 +59,7 @@ windows = { version = "0.62", features = [
 ] }
 
 [build-dependencies]
+png = "0.18"
 winresource = "0.1"
 
 # Measured with examples/perf_bench: fat LTO with opt-level 3 is ~3% larger than "z" with thin
