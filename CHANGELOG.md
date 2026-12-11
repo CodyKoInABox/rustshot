@@ -39,6 +39,8 @@ internal Rust library crate.
 - The product name is spelled **RustShot** in all dialogs, menus, and messages.
 - Saving a PNG is faster: about 2.2x at the default setting and 2.6x at the fast setting on a
   3840x2160 screenshot, with files about 6-8% smaller.
+- The tray icon is decoded when RustShot is built instead of at every start, which also drops
+  the image-decoding code from the executable (120-250 KB smaller).
 
 ### Fixed
 
