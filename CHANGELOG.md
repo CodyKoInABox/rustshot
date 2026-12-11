@@ -14,8 +14,8 @@ internal Rust library crate.
   `Ctrl` + wheel for opacity, double-click or `Esc` to close, and a right-click menu with
   Copy, Save As, Zoom 100%, Opacity and Close. Any number of pins can be open. A pin is one Win32
   window with one copy of the pixels and no timer or thread, so it costs no CPU while it sits there.
-  It follows the dark theme for its menu and works at any DPI, per monitor. It adds about 12 KiB
-  to the executable.
+  It follows the dark theme for its menu and works at any DPI, per monitor. It adds about 25 KiB
+  to the executable (1.3%).
 
 ### Performance
 
