@@ -414,9 +414,20 @@ impl Overlay {
 
         if self.modifiers.control_key() {
             let edit = if character_is(key, "z") {
-                self.editor.as_mut().map(Editor::undo)
+                // Ctrl+Shift+Z is the usual redo chord next to Ctrl+Y.
+                if self.modifiers.shift_key() {
+                    self.editor.as_mut().map(Editor::redo)
+                } else {
+                    self.editor.as_mut().map(Editor::undo)
+                }
             } else if character_is(key, "y") {
                 self.editor.as_mut().map(Editor::redo)
+            } else if character_is(key, "c") {
+                return self.export(ExportKind::Copy);
+            } else if character_is(key, "s") {
+                return self.export(ExportKind::Save);
+            } else if character_is(key, "p") {
+                return self.export(ExportKind::Print);
             } else {
                 None
             };
@@ -424,6 +435,17 @@ impl Overlay {
                 return self.finish_document_edit(edit);
             }
             return OverlayOutcome::None;
+        }
+
+        if let Key::Named(named) = key {
+            if let Some((dx, dy)) = arrow_nudge(*named, self.modifiers.shift_key()) {
+                let edit =
+                    self.editor
+                        .as_mut()
+                        .expect("editor checked above")
+                        .nudge(dx, dy, &self.source);
+                return self.finish_document_edit(edit);
+            }
         }
 
         let tool = Tool::ALL
@@ -738,12 +760,11 @@ impl Overlay {
     fn update_pointer_cursor(&self) {
         let icon = if self.hovered_button.is_some() {
             CursorIcon::Pointer
-        } else if self.editor.as_ref().is_some_and(|editor| {
-            editor.tool == Tool::Select && editor.object_handle_at(self.cursor).is_some()
-        }) {
-            CursorIcon::Move
         } else {
-            CursorIcon::Crosshair
+            self.editor
+                .as_ref()
+                .and_then(|editor| editor.hover_handle(self.cursor))
+                .map_or(CursorIcon::Crosshair, ResizeHandle::cursor_icon)
         };
         self.window.set_cursor(icon);
     }
@@ -1004,8 +1025,10 @@ impl Editor {
                 true
             }
         };
-        self.manipulation_base = None;
-        if changed {
+        // Starting an object drag drops the committed cache, so it must be rebuilt
+        // even when the drag ended where it began (a plain click on an object).
+        let had_manipulation_cache = self.manipulation_base.take().is_some();
+        if changed || had_manipulation_cache {
             self.refresh_committed_preview()?;
         }
         Ok(changed || self.text_draft.is_some())
@@ -1120,6 +1143,64 @@ impl Editor {
             self.refresh_committed_preview()?;
         }
         Ok(true)
+    }
+
+    /// The handle under the pointer for the active tool, if any.
+    ///
+    /// The Crop tool edits the capture rectangle, so its whole interior is a
+    /// move target; the Select tool only reacts to the selected object's handles.
+    fn hover_handle(&self, point: PixelPoint) -> Option<ResizeHandle> {
+        if self.gesture.is_some() {
+            return None;
+        }
+        match self.tool {
+            Tool::Crop => self
+                .crop_gesture
+                .as_ref()
+                .map(|gesture| gesture.handle)
+                .or_else(|| {
+                    selection_resize_handle(self.selection, point)
+                        .or_else(|| self.selection.contains(point).then_some(ResizeHandle::Move))
+                }),
+            Tool::Select => self.object_handle_at(point),
+            _ => None,
+        }
+    }
+
+    /// Moves the selected object, or the capture rectangle in Crop mode.
+    fn nudge(&mut self, dx: i32, dy: i32, source: &Frame) -> Result<bool> {
+        if self.gesture.is_some() || self.crop_gesture.is_some() || self.text_draft.is_some() {
+            return Ok(false);
+        }
+        if self.tool == Tool::Crop {
+            let origin = PixelPoint { x: 0, y: 0 };
+            let preview = ResizeHandle::Move.resize_pixel_rect(
+                self.selection,
+                origin,
+                PixelPoint { x: dx, y: dy },
+                source.width(),
+                source.height(),
+            );
+            if preview == self.selection {
+                return Ok(false);
+            }
+            self.crop_gesture = Some(CropGesture {
+                original: self.selection,
+                preview,
+                start: origin,
+                handle: ResizeHandle::Move,
+            });
+            return self.commit_crop(source);
+        }
+        let Some(index) = self.selected else {
+            return Ok(false);
+        };
+        // Annotation coordinates are selection-local, so the offset is exact.
+        let changed = self.document.translate(index, dx as f32, dy as f32);
+        if changed {
+            self.refresh_committed_preview()?;
+        }
+        Ok(changed)
     }
 
     fn object_handle_at(&self, point: PixelPoint) -> Option<ResizeHandle> {
@@ -1500,6 +1581,16 @@ impl ResizeHandle {
             ((center.x() - point.x()).hypot(center.y() - point.y()) <= HANDLE_HIT_RADIUS)
                 .then_some(handle)
         })
+    }
+
+    const fn cursor_icon(self) -> CursorIcon {
+        match self {
+            Self::Move => CursorIcon::Move,
+            Self::North | Self::South => CursorIcon::NsResize,
+            Self::East | Self::West => CursorIcon::EwResize,
+            Self::NorthWest | Self::SouthEast => CursorIcon::NwseResize,
+            Self::NorthEast | Self::SouthWest => CursorIcon::NeswResize,
+        }
     }
 
     fn resize_bounds(self, original: Bounds, point: Point) -> Bounds {
@@ -1896,6 +1987,18 @@ fn selection_resize_handle(selection: PixelRect, point: PixelPoint) -> Option<Re
         pixel_rect_bounds(selection),
         Point::new(point.x as f32, point.y as f32),
     )
+}
+
+/// Arrow key offset in pixels: one pixel, or ten with Shift held.
+fn arrow_nudge(key: NamedKey, shift: bool) -> Option<(i32, i32)> {
+    let step = if shift { 10 } else { 1 };
+    match key {
+        NamedKey::ArrowLeft => Some((-step, 0)),
+        NamedKey::ArrowRight => Some((step, 0)),
+        NamedKey::ArrowUp => Some((0, -step)),
+        NamedKey::ArrowDown => Some((0, step)),
+        _ => None,
+    }
 }
 
 fn character_is(key: &Key, expected: &str) -> bool {
@@ -3671,6 +3774,94 @@ mod tests {
             [Annotation::Text(_)]
         ));
         assert!(editor.text_draft.is_none());
+    }
+
+    #[test]
+    fn clicking_an_object_keeps_it_visible() {
+        let mut editor = test_editor();
+        let gesture = line_gesture(Tool::Line, StrokeStyle::default());
+        editor
+            .document
+            .add(Editor::annotation_for_gesture(&gesture).expect("line annotation"));
+        editor.refresh_committed_preview().expect("preview");
+        editor.tool = Tool::Select;
+        assert!(editor
+            .begin_object_transform(Point::new(3.0, 3.0))
+            .expect("click selects the line"));
+        assert!(!editor.commit_active_gesture().expect("click commits"));
+        assert!(editor.manipulation_base.is_none());
+        assert!(
+            editor.committed_preview.is_some(),
+            "the annotation must stay in the presentation frame after a click"
+        );
+    }
+
+    #[test]
+    fn arrow_keys_nudge_one_pixel_or_ten_with_shift() {
+        assert_eq!(arrow_nudge(NamedKey::ArrowLeft, false), Some((-1, 0)));
+        assert_eq!(arrow_nudge(NamedKey::ArrowDown, false), Some((0, 1)));
+        assert_eq!(arrow_nudge(NamedKey::ArrowRight, true), Some((10, 0)));
+        assert_eq!(arrow_nudge(NamedKey::ArrowUp, true), Some((0, -10)));
+        assert_eq!(arrow_nudge(NamedKey::Enter, false), None);
+    }
+
+    #[test]
+    fn resize_handles_map_to_matching_cursors() {
+        assert_eq!(ResizeHandle::Move.cursor_icon(), CursorIcon::Move);
+        assert_eq!(ResizeHandle::North.cursor_icon(), CursorIcon::NsResize);
+        assert_eq!(ResizeHandle::West.cursor_icon(), CursorIcon::EwResize);
+        assert_eq!(
+            ResizeHandle::SouthEast.cursor_icon(),
+            CursorIcon::NwseResize
+        );
+        assert_eq!(
+            ResizeHandle::SouthWest.cursor_icon(),
+            CursorIcon::NeswResize
+        );
+    }
+
+    #[test]
+    fn nudging_moves_the_selected_object_and_is_undoable() {
+        let source = noisy_frame(16, 16);
+        let mut editor = test_editor();
+        editor.tool = Tool::Select;
+        assert!(!editor.nudge(1, 0, &source).expect("nothing selected"));
+        editor.document.add(
+            Annotation::rectangle(
+                Point::new(1.0, 1.0),
+                Point::new(4.0, 4.0),
+                StrokeStyle::default(),
+            )
+            .expect("rectangle"),
+        );
+        editor.selected = Some(0);
+        let origin = editor.document.annotation(0).expect("annotation").bounds();
+        assert!(editor.nudge(3, -1, &source).expect("nudge"));
+        let moved = editor.document.annotation(0).expect("annotation").bounds();
+        assert_eq!(
+            (moved.left() - origin.left(), moved.top() - origin.top()),
+            (3.0, -1.0)
+        );
+        assert!(editor.undo().expect("undo"));
+        let restored = editor.document.annotation(0).expect("annotation").bounds();
+        assert_eq!(restored, origin);
+    }
+
+    #[test]
+    fn crop_mode_nudge_moves_the_capture_rectangle_inside_the_source() {
+        let source = noisy_frame(16, 16);
+        let mut editor = test_editor();
+        editor.tool = Tool::Crop;
+        assert!(!editor
+            .nudge(-1, 0, &source)
+            .expect("already at the left edge"));
+        assert!(editor.nudge(10, 2, &source).expect("move right"));
+        assert_eq!((editor.selection.x, editor.selection.y), (8, 2));
+        assert_eq!(editor.selection.width, 8);
+        assert_eq!(editor.frame.width(), 8);
+        assert!(!editor
+            .nudge(1, 0, &source)
+            .expect("clamped at the right edge"));
     }
 
     #[test]
