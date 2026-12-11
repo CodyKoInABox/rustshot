@@ -1181,14 +1181,10 @@ fn build_tray_icon(config: &Config) -> Result<TrayIcon> {
 }
 
 fn rustshot_icon() -> Result<Icon> {
-    let image = ::image::load_from_memory_with_format(
-        include_bytes!("../resources/rustshot-tray.png"),
-        ::image::ImageFormat::Png,
-    )
-    .context("the embedded RustShot tray icon is invalid")?
-    .to_rgba8();
-    let (width, height) = image.dimensions();
-    Icon::from_rgba(image.into_raw(), width, height)
+    // build.rs decodes resources/rustshot-tray.png to raw RGBA.
+    const RGBA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustshot-tray.rgba"));
+    let (width, height): (u32, u32) = include!(concat!(env!("OUT_DIR"), "/rustshot-tray-size.rs"));
+    Icon::from_rgba(RGBA.to_vec(), width, height)
         .context("Windows rejected the embedded RustShot tray icon")
 }
 
@@ -1537,5 +1533,21 @@ mod tests {
             PathBuf::from(r"C:\Windows\explorer.exe")
         );
         assert!(super::explorer_path(None).is_err());
+    }
+
+    #[test]
+    fn build_time_tray_icon_matches_the_embedded_png() {
+        let decoded = ::image::load_from_memory_with_format(
+            include_bytes!("../resources/rustshot-tray.png"),
+            ::image::ImageFormat::Png,
+        )
+        .unwrap()
+        .to_rgba8();
+        let size: (u32, u32) = include!(concat!(env!("OUT_DIR"), "/rustshot-tray-size.rs"));
+        assert_eq!(size, decoded.dimensions());
+        assert_eq!(
+            include_bytes!(concat!(env!("OUT_DIR"), "/rustshot-tray.rgba")).as_slice(),
+            decoded.as_raw().as_slice()
+        );
     }
 }
