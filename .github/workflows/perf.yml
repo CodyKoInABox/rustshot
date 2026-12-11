@@ -53,6 +53,23 @@ jobs:
           ($summary + $results) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           # Also print to the log, which is easier to fetch than the job summary.
           $summary + $results
+      - name: Measure overlay frame cost
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          # The overlay is Windows-only code in the binary, so its benchmark is an ignored
+          # test. It only reports: a failure here never fails the job.
+          $lines = cargo test --release --locked --bin rustshot editor_frame_cost -- --ignored --nocapture |
+            Where-Object { $_ -like '|*' }
+          $summary = @(
+            '',
+            '### Overlay frame cost (median ms per frame, synthetic content)',
+            '',
+            'Full repaint against the incremental repaint the overlay uses now.',
+            ''
+          )
+          ($summary + $lines) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          $summary + $lines
       - name: Measure idle resource use
         shell: pwsh
         continue-on-error: true
