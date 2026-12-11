@@ -70,6 +70,10 @@ pub struct Config {
     pub editor_color: RgbColor,
     /// Index into the editor's compact stroke-width table.
     pub editor_stroke_width: u8,
+    /// What a left click on the tray icon does. Omitted from the file while it
+    /// has the default value so older releases can still read the file.
+    #[serde(skip_serializing_if = "TrayLeftClick::is_default")]
+    pub tray_left_click: TrayLeftClick,
 }
 
 impl Config {
@@ -235,6 +239,7 @@ impl Default for Config {
             last_editor_tool: EditorTool::default(),
             editor_color: RgbColor::default(),
             editor_stroke_width: 1,
+            tray_left_click: TrayLeftClick::default(),
         }
     }
 }
@@ -262,6 +267,44 @@ impl Shortcut {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Returns a human-friendly form for menus and tooltips, such as
+    /// "Ctrl+Shift+F10". Use [as_str](Self::as_str) for storage.
+    #[must_use]
+    pub fn display_label(&self) -> String {
+        let mut control = false;
+        let mut alt = false;
+        let mut shift = false;
+        let mut windows = false;
+        let mut key = "";
+        for part in self.0.split('+') {
+            match part {
+                "control" => control = true,
+                "alt" => alt = true,
+                "shift" => shift = true,
+                "super" => windows = true,
+                other => key = other,
+            }
+        }
+        let key = key
+            .strip_prefix("Key")
+            .or_else(|| key.strip_prefix("Digit"))
+            .unwrap_or(key);
+        let mut label = String::new();
+        for (held, name) in [
+            (control, "Ctrl"),
+            (alt, "Alt"),
+            (shift, "Shift"),
+            (windows, "Win"),
+        ] {
+            if held {
+                label.push_str(name);
+                label.push('+');
+            }
+        }
+        label.push_str(key);
+        label
     }
 
     /// Converts the setting to the registration type used by `global-hotkey`.
@@ -374,6 +417,25 @@ pub enum MonitorScope {
     CursorMonitor,
     /// Capture the bounding rectangle containing every active display.
     VirtualDesktop,
+}
+
+/// Action of a left click on the tray icon.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayLeftClick {
+    /// Open the region selector, like Lightshot.
+    #[default]
+    Region,
+    /// Capture the configured monitor scope and save it immediately.
+    FullScreen,
+    /// Open the tray menu, like a right click.
+    Menu,
+}
+
+impl TrayLeftClick {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Editor tool persisted between region-capture sessions.
@@ -496,7 +558,7 @@ pub enum ConfigValidationError {
 #[derive(Debug, Error)]
 pub enum ConfigError {
     /// No per-user project directory is available on this system.
-    #[error("could not determine the per-user Rustshot configuration directory")]
+    #[error("could not determine the per-user RustShot configuration directory")]
     ConfigurationDirectoryUnavailable,
     /// A filesystem operation failed.
     #[error("failed to {operation} at `{}`: {source}", path.display())]
@@ -609,7 +671,7 @@ mod tests {
 
     use super::{
         Config, ConfigError, ConfigValidationError, EditorTool, MonitorScope, PngCompression,
-        RgbColor, ScreenshotFormat, Shortcut,
+        RgbColor, ScreenshotFormat, Shortcut, TrayLeftClick,
     };
 
     static TEST_DIRECTORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -749,12 +811,38 @@ mod tests {
             last_editor_tool: EditorTool::Callout,
             editor_color: RgbColor::new(12, 34, 56),
             editor_stroke_width: 3,
+            tray_left_click: TrayLeftClick::Menu,
         };
 
         let serialized = toml::to_string_pretty(&config).expect("config should serialize");
         let decoded: Config = toml::from_str(&serialized).expect("config should deserialize");
 
         assert_eq!(decoded, config);
+    }
+
+    #[test]
+    fn default_tray_click_is_not_written_so_older_releases_can_read_the_file() {
+        let serialized = toml::to_string_pretty(&Config::default()).expect("serializes");
+        assert!(!serialized.contains("tray_left_click"), "{serialized}");
+
+        let mut config = Config::default();
+        config.tray_left_click = TrayLeftClick::FullScreen;
+        let serialized = toml::to_string_pretty(&config).expect("serializes");
+        assert!(
+            serialized.contains("tray_left_click = \"full_screen\""),
+            "{serialized}"
+        );
+        let decoded: Config = toml::from_str(&serialized).expect("deserializes");
+        assert_eq!(decoded.tray_left_click, TrayLeftClick::FullScreen);
+    }
+
+    #[test]
+    fn shortcut_labels_are_human_friendly() {
+        let label = |text: &str| Shortcut::new(text).expect("valid shortcut").display_label();
+        assert_eq!(label("control+shift+F10"), "Ctrl+Shift+F10");
+        assert_eq!(label("alt+shift+control+KeyR"), "Ctrl+Alt+Shift+R");
+        assert_eq!(label("super+Digit1"), "Win+1");
+        assert_eq!(label("F8"), "F8");
     }
 
     #[test]

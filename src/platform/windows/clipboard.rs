@@ -226,7 +226,7 @@ fn create_owner_window() -> Result<HWND> {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             class_name,
-            w!("Rustshot clipboard"),
+            w!("RustShot clipboard"),
             WINDOW_STYLE::default(),
             0,
             0,

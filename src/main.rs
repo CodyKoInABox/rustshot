@@ -26,9 +26,9 @@ fn main() {
         Ok(None) => {
             rfd::MessageDialog::new()
                 .set_level(rfd::MessageLevel::Info)
-                .set_title("Rustshot is already running")
+                .set_title("RustShot is already running")
                 .set_description(
-                    "Rustshot is already running in this Windows session. Use its tray icon or configured shortcuts.",
+                    "RustShot is already running in this Windows session. Use its tray icon or your capture shortcuts.",
                 )
                 .show();
             return;
@@ -37,7 +37,7 @@ fn main() {
             diagnostics::record_error("Single-instance check failed", &error.to_string());
             rfd::MessageDialog::new()
                 .set_level(rfd::MessageLevel::Error)
-                .set_title("Rustshot could not start")
+                .set_title("RustShot could not start")
                 .set_description(error.to_string())
                 .show();
             std::process::exit(1);
@@ -55,10 +55,10 @@ fn main() {
     // Turns delay-rendered clipboard formats into real data before exiting.
     rustshot::platform::windows::clipboard::shutdown();
     if let Err(error) = result {
-        diagnostics::record_error("Rustshot could not start", &error.to_string());
+        diagnostics::record_error("RustShot could not start", &error.to_string());
         rfd::MessageDialog::new()
             .set_level(rfd::MessageLevel::Error)
-            .set_title("Rustshot could not start")
+            .set_title("RustShot could not start")
             .set_description(error.to_string())
             .show();
         std::process::exit(1);
@@ -71,7 +71,7 @@ fn install_panic_dialog() {
         diagnostics::record_error("Unexpected panic", &panic.to_string());
         rfd::MessageDialog::new()
             .set_level(rfd::MessageLevel::Error)
-            .set_title("Rustshot encountered an unexpected error")
+            .set_title("RustShot ran into an unexpected error")
             .set_description(panic.to_string())
             .show();
     }));
@@ -79,5 +79,5 @@ fn install_panic_dialog() {
 
 #[cfg(not(target_os = "windows"))]
 fn main() {
-    eprintln!("Rustshot's first release currently supports Windows only.");
+    eprintln!("RustShot currently supports Windows only.");
 }
