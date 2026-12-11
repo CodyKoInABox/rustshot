@@ -1424,22 +1424,19 @@ pub fn draw_text_rgba(
     }
 }
 
-/// Draws antialiased text into the overlay's packed `0x00RRGGBB` presentation buffer.
-pub fn draw_text_bgrx(
-    pixels: &mut [u32],
-    width: u32,
-    height: u32,
+/// Calls `visit` with the top-left pixel, metrics and coverage bitmap of every
+/// glyph [draw_text_bgrx] paints for `text`.
+fn for_each_ui_glyph(
     position: Point,
     text: &str,
-    color: Color,
     size: f32,
+    mut visit: impl FnMut(i32, i32, &Metrics, &[u8]),
 ) {
     let Some(font) = ui_font() else {
         return;
     };
     let size = size.clamp(MIN_TEXT_SIZE, MAX_TEXT_SIZE);
     let line_height = (size * 1.25).ceil() as i32;
-    let stride = width as usize;
     let mut baseline_y = position.y.round() as i32 + size.ceil() as i32;
     for line in text.lines() {
         let mut cursor_x = position.x;
@@ -1452,46 +1449,118 @@ pub fn draw_text_bgrx(
             }
             let glyph = rasterized_glyph(font, character, size);
             let metrics = glyph.metrics;
-            let bitmap = &glyph.bitmap;
             let draw_x = cursor_x.round() as i32 + metrics.xmin;
             let draw_y = baseline_y - metrics.height as i32 - metrics.ymin;
-            for row in 0..metrics.height {
-                let y = draw_y + row as i32;
-                if y < 0 || y >= height as i32 {
-                    continue;
-                }
-                for column in 0..metrics.width {
-                    let x = draw_x + column as i32;
-                    if x < 0 || x >= width as i32 {
-                        continue;
-                    }
-                    let coverage = u32::from(bitmap[row * metrics.width + column]);
-                    let alpha = coverage * u32::from(color.alpha) / 255;
-                    if alpha == 0 {
-                        continue;
-                    }
-                    let index = y as usize * stride + x as usize;
-                    let destination = pixels[index];
-                    let inverse = 255 - alpha;
-                    let red = (u32::from(color.red) * alpha
-                        + ((destination >> 16) & 0xff) * inverse
-                        + 127)
-                        / 255;
-                    let green = (u32::from(color.green) * alpha
-                        + ((destination >> 8) & 0xff) * inverse
-                        + 127)
-                        / 255;
-                    let blue =
-                        (u32::from(color.blue) * alpha + (destination & 0xff) * inverse + 127)
-                            / 255;
-                    pixels[index] = (red << 16) | (green << 8) | blue;
-                }
-            }
+            visit(draw_x, draw_y, &metrics, &glyph.bitmap);
             cursor_x += metrics.advance_width;
             previous = Some(character);
         }
         baseline_y += line_height;
     }
+}
+
+/// The pixels [draw_text_bgrx] can touch, as half-open `[left, top, right, bottom]`
+/// edges, or `None` when it draws nothing.
+#[must_use]
+pub fn text_bgrx_bounds(position: Point, text: &str, size: f32) -> Option<[i32; 4]> {
+    let mut bounds: Option<[i32; 4]> = None;
+    for_each_ui_glyph(position, text, size, |x, y, metrics, _| {
+        if metrics.width == 0 || metrics.height == 0 {
+            return;
+        }
+        let glyph = [
+            x,
+            y,
+            x.saturating_add(metrics.width as i32),
+            y.saturating_add(metrics.height as i32),
+        ];
+        bounds = Some(bounds.map_or(glyph, |b| {
+            [
+                b[0].min(glyph[0]),
+                b[1].min(glyph[1]),
+                b[2].max(glyph[2]),
+                b[3].max(glyph[3]),
+            ]
+        }));
+    });
+    bounds
+}
+
+/// Draws antialiased text into the overlay's packed `0x00RRGGBB` presentation buffer.
+pub fn draw_text_bgrx(
+    pixels: &mut [u32],
+    width: u32,
+    height: u32,
+    position: Point,
+    text: &str,
+    color: Color,
+    size: f32,
+) {
+    draw_text_bgrx_clipped(
+        pixels,
+        width,
+        height,
+        [0, 0, i32::MAX, i32::MAX],
+        position,
+        text,
+        color,
+        size,
+    );
+}
+
+/// [draw_text_bgrx] that only writes pixels inside the half-open
+/// `[left, top, right, bottom]` clip. Pixels inside the clip come out exactly
+/// as an unclipped draw would leave them.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_text_bgrx_clipped(
+    pixels: &mut [u32],
+    width: u32,
+    height: u32,
+    clip: [i32; 4],
+    position: Point,
+    text: &str,
+    color: Color,
+    size: f32,
+) {
+    let stride = width as usize;
+    let left = clip[0].max(0);
+    let top = clip[1].max(0);
+    let right = clip[2].min(i32::try_from(width).unwrap_or(i32::MAX));
+    let bottom = clip[3].min(i32::try_from(height).unwrap_or(i32::MAX));
+    if right <= left || bottom <= top {
+        return;
+    }
+    for_each_ui_glyph(position, text, size, |draw_x, draw_y, metrics, bitmap| {
+        for row in 0..metrics.height {
+            let y = draw_y + row as i32;
+            if y < top || y >= bottom {
+                continue;
+            }
+            for column in 0..metrics.width {
+                let x = draw_x + column as i32;
+                if x < left || x >= right {
+                    continue;
+                }
+                let coverage = u32::from(bitmap[row * metrics.width + column]);
+                let alpha = coverage * u32::from(color.alpha) / 255;
+                if alpha == 0 {
+                    continue;
+                }
+                let index = y as usize * stride + x as usize;
+                let destination = pixels[index];
+                let inverse = 255 - alpha;
+                let red =
+                    (u32::from(color.red) * alpha + ((destination >> 16) & 0xff) * inverse + 127)
+                        / 255;
+                let green =
+                    (u32::from(color.green) * alpha + ((destination >> 8) & 0xff) * inverse + 127)
+                        / 255;
+                let blue =
+                    (u32::from(color.blue) * alpha + (destination & 0xff) * inverse + 127) / 255;
+                pixels[index] = (red << 16) | (green << 8) | blue;
+            }
+        }
+    });
 }
 
 fn blend_straight_pixel(destination: &mut [u8], source: [u8; 4]) {

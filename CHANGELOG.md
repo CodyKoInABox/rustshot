@@ -86,6 +86,14 @@ internal Rust library crate.
 
 ### Changed
 
+- **The editor repaints only what changed.** Drawing, shape previews, dragging or resizing an
+  object, typing, popups, tooltips, toolbar hover and region resizing now repaint (and present)
+  just the affected pixels instead of the whole screen. In a headless benchmark of the editor's
+  paint code (median per frame, no GPU or window), a pen stroke went from 1.9 ms to 0.08 ms at
+  1080p and from about 8 ms to 0.1 ms at 4K; resizing the capture region, the heaviest case, went
+  from about 12 ms to 2.3 ms at 4K. A test compares every frame of a scripted editing session with a
+  full repaint at 100%, 150% and 200% scaling.
+
 - **Esc steps back one level at a time**: it closes an open popup or discards the text or
   callout being typed, then cancels a drag, then deselects the selected object, and only then
   cancels the capture. Esc never deletes annotations.
