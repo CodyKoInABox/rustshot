@@ -30,7 +30,7 @@ jobs:
         with:
           key: perf
       - name: Build release executable and benchmark
-        run: cargo build --release --locked --bin rustshot --example perf_bench --example mem_stages
+        run: cargo build --release --locked --bin rustshot --example perf_bench --example pin_probe --example mem_stages
       - name: Report size and benchmark results
         shell: pwsh
         run: |
@@ -70,6 +70,46 @@ jobs:
           )
           ($summary + $lines) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           $summary + $lines
+      - name: Measure pinned screenshots
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          # Opens synthetic pins (examples/pin_probe.rs), lets them settle, then samples the
+          # process while they sit idle. Informational only.
+          $rows = @()
+          foreach ($case in @(@(0, '1920x1080'), @(1, '1920x1080'), @(5, '1920x1080'), @(1, '3840x2160'))) {
+            $out = Join-Path $env:RUNNER_TEMP "pin-probe-$($case[0])-$($case[1]).txt"
+            Remove-Item $out -ErrorAction SilentlyContinue
+            $process = Start-Process -FilePath ./target/release/examples/pin_probe.exe -ArgumentList $case[0], $case[1], 60 -PassThru -RedirectStandardOutput $out
+            try {
+              $deadline = (Get-Date).AddSeconds(40)
+              while (-not ((Test-Path $out) -and (Select-String -Path $out -Pattern 'ready' -Quiet))) {
+                if ($process.HasExited -or (Get-Date) -gt $deadline) { throw "pin_probe did not start (exit code $($process.ExitCode))" }
+                Start-Sleep -Milliseconds 250
+              }
+              Start-Sleep -Seconds 3
+              $process.Refresh()
+              $cpuBefore = $process.TotalProcessorTime.TotalMilliseconds
+              Start-Sleep -Seconds 10
+              $process.Refresh()
+              $rows += ('| {0} | {1} | {2:N1} MiB | {3:N1} MiB | {4:N0} ms over 10 s |' -f $case[0], $case[1], ($process.PrivateMemorySize64 / 1MB), ($process.WorkingSet64 / 1MB), ($process.TotalProcessorTime.TotalMilliseconds - $cpuBefore))
+            } catch {
+              $rows += ('| {0} | {1} | failed: {2} | | |' -f $case[0], $case[1], $_.Exception.Message)
+            } finally {
+              if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force }
+            }
+          }
+          $lines = @(
+            '',
+            '### Pinned screenshots, idle (3 s settle, 10 s sample)',
+            '',
+            'A 1920x1080 image is 7.9 MiB and a 3840x2160 image 31.6 MiB of pixels.',
+            '',
+            '| Pins | Image | Private memory | Working set | CPU while idle |',
+            '|---:|---|---:|---:|---:|'
+          ) + $rows
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          $lines
       - name: Measure idle resource use
         shell: pwsh
         continue-on-error: true

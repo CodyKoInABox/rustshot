@@ -13,6 +13,7 @@ use rustshot::{
         encode, encode_clipboard_png, png_threads, EncodeOptions, OutputFormat, PngCompression,
     },
     frame::{Frame, PhysicalPoint, PhysicalRect},
+    png_parallel::{encode_png, Compression, Filtering, Pixels, Settings},
     raster::{self, Rect},
 };
 
@@ -337,6 +338,30 @@ fn main() {
         bench.run(label, "copy: PNG (before: png crate fdeflate)", 10, || {
             black_box(legacy_clipboard_png(&source));
         });
+        for (name, compression) in [
+            ("zlib level 1", Compression::Zlib(1)),
+            ("fdeflate", Compression::Fdeflate),
+        ] {
+            for threads in [1_usize, 2, 4, 8] {
+                bench.run(
+                    label,
+                    &format!("copy: PNG banded {name}, {threads} thread(s)"),
+                    10,
+                    || {
+                        black_box(encode_png(
+                            source.width(),
+                            source.height(),
+                            Pixels::OpaqueRgba(source.rgba()),
+                            Settings {
+                                compression,
+                                threads,
+                                filtering: Filtering::Sub,
+                            },
+                        ));
+                    },
+                );
+            }
+        }
         bench.run(label, "copy: PNG (banded, all cores)", 10, || {
             black_box(encode_clipboard_png(&source, png_threads()));
         });
