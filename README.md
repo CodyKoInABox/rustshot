@@ -98,7 +98,7 @@ After selecting a region, annotations remain editable until export.
 | `B`, `M` | Secure redaction, pixelation |
 | `D` | Eraser tool; click an object to delete it |
 | `Delete` | Delete the selected object |
-| `G` | Crop the captured region |
+| `G` | Crop the captured region (also: drag the region's handles with Select to resize it; undo covers it) |
 | `I` | Eyedropper |
 | `K` / `Shift+K` | Cycle the preset colors / open the custom color dialog |
 | `U` / `Ctrl+Z` | Undo |
