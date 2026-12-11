@@ -1500,7 +1500,8 @@ impl Editor {
         if self.gesture.is_some() || self.crop_gesture.is_some() || self.text_draft.is_some() {
             return Ok(false);
         }
-        if self.tool == Tool::Crop {
+        // With Select and nothing selected the arrows move the region, as with Crop.
+        if self.tool == Tool::Crop || (self.tool == Tool::Select && self.selected.is_none()) {
             let origin = PixelPoint { x: 0, y: 0 };
             let preview = ResizeHandle::Move.resize_pixel_rect(
                 self.selection,
@@ -5346,7 +5347,6 @@ mod tests {
         let source = noisy_frame(16, 16);
         let mut editor = test_editor();
         editor.tool = Tool::Select;
-        assert!(!editor.nudge(1, 0, &source).expect("nothing selected"));
         editor.document.add(
             Annotation::rectangle(
                 Point::new(1.0, 1.0),
@@ -5366,6 +5366,34 @@ mod tests {
         assert!(editor.undo(&noisy_frame(8, 8)).expect("undo"));
         let restored = editor.document.annotation(0).expect("annotation").bounds();
         assert_eq!(restored, origin);
+    }
+
+    #[test]
+    fn select_tool_nudges_the_region_when_nothing_is_selected() {
+        let source = noisy_frame(16, 16);
+        let mut editor = test_editor();
+        editor.tool = Tool::Select;
+        assert!(!editor
+            .nudge(0, -1, &source)
+            .expect("already at the top edge"));
+        assert!(editor.nudge(3, 2, &source).expect("move the region"));
+        assert_eq!((editor.selection.x, editor.selection.y), (3, 2));
+        assert_eq!(editor.frame.width(), 8);
+        assert!(editor.undo(&source).expect("undo the move"));
+        assert_eq!((editor.selection.x, editor.selection.y), (0, 0));
+
+        // With an object selected the arrows move the object instead.
+        editor.document.add(
+            Annotation::rectangle(
+                Point::new(1.0, 1.0),
+                Point::new(4.0, 4.0),
+                StrokeStyle::default(),
+            )
+            .expect("rectangle"),
+        );
+        editor.selected = Some(0);
+        assert!(editor.nudge(1, 0, &source).expect("move the object"));
+        assert_eq!((editor.selection.x, editor.selection.y), (0, 0));
     }
 
     #[test]

@@ -8,6 +8,9 @@ internal Rust library crate.
 
 ### Added
 
+- With the **Select tool and nothing selected, the arrow keys move the capture region** by 1 px
+  (10 px with Shift), as they already did with Crop. The move can be undone.
+
 - **The region can be resized while editing.** The Select tool (and the Crop tool) now show
   resize handles on the capture region; drag a corner or edge to grow or shrink it, with a live
   size readout. Region changes go through undo and redo in order with your annotations.
