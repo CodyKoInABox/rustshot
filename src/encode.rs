@@ -14,6 +14,7 @@ use thiserror::Error;
 use crate::{
     config::{Config, PngCompression as ConfigPngCompression, ScreenshotFormat},
     frame::Frame,
+    png_parallel::{encode_png, Channels},
 };
 
 const TEMP_FILE_ATTEMPTS: usize = 32;
@@ -115,7 +116,9 @@ impl From<&Config> for EncodeOptions {
 /// Encodes one frame using the selected output format.
 ///
 /// PNGs carry an sRGB chunk and are stored as 8-bit RGB when every pixel is
-/// opaque (the common case for screenshots), or 8-bit RGBA otherwise.
+/// opaque (the common case for screenshots), or 8-bit RGBA otherwise. The
+/// default and best modes compress horizontal bands on several threads (see
+/// [`crate::png_parallel`]); fast mode uses the png crate's fdeflate path.
 /// JPEG cannot store transparency, so translucent pixels are composited over
 /// white before encoding.
 pub fn encode(frame: &Frame, options: EncodeOptions) -> Result<Vec<u8>, EncodeError> {
@@ -126,28 +129,44 @@ pub fn encode(frame: &Frame, options: EncodeOptions) -> Result<Vec<u8>, EncodeEr
     let mut encoded = Vec::new();
     match options.format {
         OutputFormat::Png => {
-            let compression = match options.png_compression {
-                PngCompression::Fast => png::Compression::Fast,
-                PngCompression::Default => png::Compression::Balanced,
-                PngCompression::Best => png::Compression::High,
-            };
-            encoded = if is_opaque(frame.rgba()) {
-                let rgb = rgba_to_rgb(frame.rgba());
-                write_png(
-                    frame,
-                    &rgb,
-                    png::ColorType::Rgb,
-                    compression,
-                    png::Filter::Adaptive,
-                )?
+            let opaque = is_opaque(frame.rgba());
+            let rgb;
+            let (pixels, channels) = if opaque {
+                rgb = rgba_to_rgb(frame.rgba());
+                (&rgb[..], Channels::Rgb)
             } else {
-                write_png(
+                (frame.rgba(), Channels::Rgba)
+            };
+            encoded = match options.png_compression {
+                PngCompression::Fast => write_png(
                     frame,
-                    frame.rgba(),
-                    png::ColorType::Rgba,
-                    compression,
+                    pixels,
+                    if opaque {
+                        png::ColorType::Rgb
+                    } else {
+                        png::ColorType::Rgba
+                    },
+                    png::Compression::Fast,
                     png::Filter::Adaptive,
-                )?
+                )?,
+                // zlib levels 6 and 9 are what the png crate used for these modes
+                // (same sizes), now split across threads.
+                PngCompression::Default => encode_png(
+                    frame.width(),
+                    frame.height(),
+                    channels,
+                    pixels,
+                    6,
+                    png_threads(),
+                ),
+                PngCompression::Best => encode_png(
+                    frame.width(),
+                    frame.height(),
+                    channels,
+                    pixels,
+                    9,
+                    png_threads(),
+                ),
             };
         }
         OutputFormat::Jpeg => {
@@ -186,6 +205,14 @@ pub fn encode_clipboard_png(frame: &Frame) -> Result<Vec<u8>, EncodeError> {
         pixel[3] = u8::MAX;
     }
     write_png(frame, &opaque, png::ColorType::Rgba, compression, filter)
+}
+
+/// Worker threads for the banded PNG writer: every core up to 8, since more
+/// bands than that only add scheduling overhead on a screenshot-sized image.
+fn png_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8)
 }
 
 fn write_png(
