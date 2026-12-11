@@ -1929,6 +1929,7 @@ const FIELD_WIDTH: i32 = 104;
 const BUTTON_WIDTH: i32 = 58;
 const RESET_WIDTH: i32 = 42;
 const COMBO_WIDTH: i32 = 143;
+const LANGUAGE_LABEL_WIDTH: i32 = 40;
 
 /// Dialog layout in dialog units. Add a row here and everything below it
 /// moves; nothing is positioned by hand. Every mnemonic letter is unique.
@@ -1958,10 +1959,12 @@ fn settings_spec(language: Language) -> Spec {
                         label(Msg::LabelTrayClick),
                         combo(IDC_TRAY_LEFT_CLICK, COMBO_WIDTH),
                     ]),
-                    Row(vec![label(Msg::LabelTheme), combo(IDC_THEME, COMBO_WIDTH)]),
+                    // Language shares the theme row so the dialog stays as tall as before.
                     Row(vec![
-                        label(Msg::LabelLanguage),
-                        combo(IDC_LANGUAGE, COMBO_WIDTH),
+                        label(Msg::LabelTheme),
+                        combo(IDC_THEME, COMBO_WIDTH),
+                        fixed(0, Kind::Label, Msg::LabelLanguage, LANGUAGE_LABEL_WIDTH),
+                        blank(IDC_LANGUAGE, Kind::Combo),
                     ]),
                 ],
             }),

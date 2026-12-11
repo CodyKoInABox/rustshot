@@ -226,7 +226,7 @@ messages! {
     ThemeSystem => ("Follow Windows", "Seguir o Windows"),
     ThemeLight => ("Light", "Claro"),
     ThemeDark => ("Dark", "Escuro"),
-    LanguageAuto => ("Automatic (follow Windows)", "Automático (seguir o Windows)"),
+    LanguageAuto => ("Automatic", "Automático"),
     ErrChooseFolder => ("Could not choose a folder", "Não foi possível escolher uma pasta"),
     ErrRestoreDefaults => ("Could not restore defaults", "Não foi possível restaurar os padrões"),
     ErrSettingsUi => ("Settings UI failed", "Falha na interface das configurações"),
