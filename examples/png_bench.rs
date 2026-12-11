@@ -3,13 +3,17 @@
 //! Usage: png_bench <dir-of-.rgb-files> [width height] [filter-substring]
 //!
 //! Prints the median of 3 timings and the output size for the png crate at
-//! zlib level 6 (the previous default) and for the banded multi-threaded
-//! writer at several thread counts, and checks that every output decodes back
-//! to the input.
+//! zlib level 6 (the old default save), the clipboard PNG writer, and the banded
+//! multi-threaded writer at several settings, and checks that every output
+//! decodes back to the input.
 use std::{fs, path::PathBuf, time::Instant};
 
 use png::{BitDepth, ColorType, Compression, Encoder, Filter};
-use rustshot::png_parallel::{encode_png, Channels};
+use rustshot::{
+    encode::encode_clipboard_png,
+    frame::{Frame, PhysicalPoint},
+    png_parallel::{encode_png, Filtering, Pixels, Settings},
+};
 
 type Config<'a> = (String, Box<dyn Fn() -> Vec<u8> + 'a>);
 
@@ -27,16 +31,31 @@ fn png_crate(rgb: &[u8], width: u32, height: u32) -> Vec<u8> {
     out
 }
 
+/// The clipboard PNG before it was banded: png crate, fdeflate, Sub, RGBA.
+fn old_clipboard_png(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut encoder = Encoder::new(&mut out, width, height);
+    encoder.set_color(ColorType::Rgba);
+    encoder.set_depth(BitDepth::Eight);
+    encoder.set_compression(Compression::Fast);
+    encoder.set_filter(Filter::Sub);
+    encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(rgba).unwrap();
+    writer.finish().unwrap();
+    out
+}
+
 fn median_ms(mut run: impl FnMut() -> usize) -> (f64, usize) {
     let mut times = Vec::new();
     let mut size = 0;
-    for _ in 0..3 {
+    for _ in 0..5 {
         let start = Instant::now();
         size = run();
         times.push(start.elapsed().as_secs_f64() * 1000.0);
     }
     times.sort_by(f64::total_cmp);
-    (times[1], size)
+    (times[2], size)
 }
 
 fn main() {
@@ -51,21 +70,70 @@ fn main() {
         .collect();
     files.sort();
     println!(
-        "{:<16} {:<14} {:>9} {:>11}",
+        "{:<16} {:<18} {:>9} {:>11}",
         "file", "config", "ms", "bytes"
     );
     for path in files {
         let rgb = fs::read(&path).unwrap();
+        let rgba: Vec<u8> = rgb
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect();
+        let frame = Frame::new(PhysicalPoint::new(0, 0), width, height, rgba.clone()).unwrap();
         let name = path.file_stem().unwrap().to_string_lossy().into_owned();
-        let mut configs: Vec<Config<'_>> = vec![(
-            "png-crate-L6".into(),
-            Box::new(|| png_crate(&rgb, width, height)),
-        )];
-        for (level, threads) in [(6_u8, 1_usize), (6, 2), (6, 4), (6, 8), (5, 8), (9, 8)] {
-            let rgb = &rgb;
+        let mut configs: Vec<Config<'_>> = vec![
+            (
+                "png-crate-L6".into(),
+                Box::new(|| png_crate(&rgb, width, height)),
+            ),
+            (
+                "clipboard-old".into(),
+                Box::new(|| old_clipboard_png(&rgba, width, height)),
+            ),
+            (
+                "clipboard-new-t4".into(),
+                Box::new(|| encode_clipboard_png(&frame, 4)),
+            ),
+            (
+                "clipboard-new-t8".into(),
+                Box::new(|| encode_clipboard_png(&frame, 8)),
+            ),
+        ];
+        for (level, filtering, threads) in [
+            (6_u8, Filtering::Adaptive, 8_usize),
+            (1, Filtering::Sub, 1),
+            (1, Filtering::Sub, 4),
+            (1, Filtering::Sub, 8),
+            (1, Filtering::Adaptive, 1),
+            (1, Filtering::Adaptive, 2),
+            (1, Filtering::Adaptive, 4),
+            (1, Filtering::Adaptive, 8),
+            (1, Filtering::Sub, 2),
+            (2, Filtering::Sub, 8),
+            (3, Filtering::Sub, 8),
+        ] {
+            let rgba = &rgba;
+            let tag = if filtering == Filtering::Sub {
+                "sub"
+            } else {
+                "adp"
+            };
             configs.push((
-                format!("band-L{level}-t{threads}"),
-                Box::new(move || encode_png(width, height, Channels::Rgb, rgb, level, threads)),
+                format!("band-L{level}-{tag}-t{threads}"),
+                Box::new(move || {
+                    encode_png(
+                        width,
+                        height,
+                        Pixels::OpaqueRgba(rgba),
+                        Settings {
+                            level,
+                            threads,
+                            filtering,
+                        },
+                    )
+                }),
             ));
         }
         for (label, run) in &configs {
@@ -73,9 +141,18 @@ fn main() {
                 continue;
             }
             let (ms, size) = median_ms(|| run().len());
-            println!("{name:<16} {label:<14} {ms:>9.1} {size:>11}");
+            println!("{name:<16} {label:<18} {ms:>9.1} {size:>11}");
         }
-        let check = encode_png(width, height, Channels::Rgb, &rgb, 6, 4);
+        let check = encode_png(
+            width,
+            height,
+            Pixels::OpaqueRgba(&rgba),
+            Settings {
+                level: 1,
+                threads: 4,
+                filtering: Filtering::Sub,
+            },
+        );
         let mut reader = png::Decoder::new(std::io::Cursor::new(&check))
             .read_info()
             .unwrap();

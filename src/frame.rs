@@ -1,5 +1,7 @@
 //! Owned RGBA screenshot pixels and physical-desktop geometry.
 
+use std::sync::Arc;
+
 use thiserror::Error;
 
 const RGBA_CHANNELS: usize = 4;
@@ -97,12 +99,15 @@ impl PhysicalRect {
 /// A tightly packed, row-major image in straight-alpha RGBA8 format.
 ///
 /// `origin` locates the top-left pixel in physical desktop coordinates.
+///
+/// The pixels are reference counted and never mutated in place, so cloning a frame
+/// (the editor hands one out for every copy, save or print) does not copy the image.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Frame {
     origin: PhysicalPoint,
     width: u32,
     height: u32,
-    rgba: Vec<u8>,
+    rgba: Arc<Vec<u8>>,
 }
 
 impl Frame {
@@ -126,7 +131,7 @@ impl Frame {
             origin,
             width,
             height,
-            rgba,
+            rgba: Arc::new(rgba),
         })
     }
 
@@ -162,7 +167,7 @@ impl Frame {
 
     #[must_use]
     pub fn into_rgba(self) -> Vec<u8> {
-        self.rgba
+        Arc::try_unwrap(self.rgba).unwrap_or_else(|shared| shared.as_ref().clone())
     }
 
     #[must_use]

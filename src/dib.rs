@@ -6,6 +6,8 @@
 //! but many clipboard consumers mishandle them (flipped or shifted images, or
 //! a transparent paste), so neither is used here.
 
+use std::thread;
+
 use thiserror::Error;
 
 use crate::frame::Frame;
@@ -14,6 +16,8 @@ use crate::frame::Frame;
 pub const INFO_HEADER_SIZE: usize = 40;
 const BYTES_PER_PIXEL: usize = 4;
 const BI_RGB: u32 = 0;
+/// Frames smaller than this convert on the calling thread: spawning costs more than it saves.
+const PARALLEL_MIN_BYTES: usize = 4 << 20;
 
 #[derive(Debug, Error, Eq, PartialEq)]
 pub enum DibError {
@@ -41,6 +45,16 @@ pub fn packed_len(frame: &Frame) -> Result<usize, DibError> {
 /// 255: screenshots are opaque, and apps that read the fourth byte as alpha
 /// would otherwise paste a transparent image.
 pub fn write_packed(frame: &Frame, output: &mut [u8]) -> Result<(), DibError> {
+    write_packed_with_threads(frame, output, 1)
+}
+
+/// Like [`write_packed`], splitting rows across up to `threads` threads for large frames.
+/// The bytes written do not depend on `threads`.
+pub fn write_packed_with_threads(
+    frame: &Frame,
+    output: &mut [u8],
+    threads: usize,
+) -> Result<(), DibError> {
     let expected = packed_len(frame)?;
     if output.len() != expected {
         return Err(DibError::BufferLength {
@@ -53,25 +67,53 @@ pub fn write_packed(frame: &Frame, output: &mut [u8]) -> Result<(), DibError> {
 
     // Rows are 4-byte aligned already at 32 bpp, so the stride needs no padding.
     let stride = frame.stride();
-    for (source_row, destination_row) in frame
-        .rgba()
-        .chunks_exact(stride)
-        .zip(pixels.chunks_exact_mut(stride).rev())
-    {
-        for (rgba, bgra) in source_row
-            .as_chunks::<BYTES_PER_PIXEL>()
-            .0
-            .iter()
-            .zip(destination_row.as_chunks_mut::<BYTES_PER_PIXEL>().0)
-        {
-            let value = u32::from_le_bytes(*rgba);
-            // Little-endian RGBA -> BGRA: swap the red and blue bytes and
-            // force alpha to 255.
-            let swapped = ((value & 0xff) << 16) | (value & 0xff00) | ((value >> 16) & 0xff);
-            *bgra = (swapped | 0xff00_0000).to_le_bytes();
+    let rows = frame.rgba().len() / stride;
+    let workers = if frame.rgba().len() >= PARALLEL_MIN_BYTES {
+        threads.clamp(1, rows)
+    } else {
+        1
+    };
+    let source = frame.rgba().chunks_exact(stride);
+    let destination = pixels.chunks_exact_mut(stride).rev();
+    if workers == 1 {
+        for (source_row, destination_row) in source.zip(destination) {
+            swizzle_row(source_row, destination_row);
         }
+    } else {
+        // Contiguous groups of rows per thread keep each thread streaming through
+        // memory. Page faults on the fresh destination are shared out too.
+        let per_worker = rows.div_ceil(workers);
+        let pairs: Vec<(&[u8], &mut [u8])> = source.zip(destination).collect();
+        thread::scope(|scope| {
+            let mut pairs = pairs;
+            while !pairs.is_empty() {
+                let rest = pairs.split_off(per_worker.min(pairs.len()));
+                let group = std::mem::replace(&mut pairs, rest);
+                scope.spawn(move || {
+                    for (source_row, destination_row) in group {
+                        swizzle_row(source_row, destination_row);
+                    }
+                });
+            }
+        });
     }
     Ok(())
+}
+
+/// RGBA to BGRA for one row, with alpha forced to 255.
+fn swizzle_row(source: &[u8], destination: &mut [u8]) {
+    for (rgba, bgra) in source
+        .as_chunks::<BYTES_PER_PIXEL>()
+        .0
+        .iter()
+        .zip(destination.as_chunks_mut::<BYTES_PER_PIXEL>().0)
+    {
+        let value = u32::from_le_bytes(*rgba);
+        // Little-endian RGBA -> BGRA: swap the red and blue bytes and
+        // force alpha to 255.
+        let swapped = ((value & 0xff) << 16) | (value & 0xff00) | ((value >> 16) & 0xff);
+        *bgra = (swapped | 0xff00_0000).to_le_bytes();
+    }
 }
 
 fn info_header(frame: &Frame) -> [u8; INFO_HEADER_SIZE] {
@@ -163,5 +205,21 @@ mod tests {
                 actual: INFO_HEADER_SIZE + 3
             })
         );
+    }
+
+    #[test]
+    fn threaded_conversion_matches_the_single_threaded_bytes() {
+        // Above PARALLEL_MIN_BYTES so the threaded path really runs.
+        let (width, height) = (1500_u32, 900_u32);
+        let rgba: Vec<u8> = (0..width as usize * height as usize * 4)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        let frame = Frame::new(PhysicalPoint::default(), width, height, rgba).unwrap();
+        let serial = packed(&frame);
+        for threads in [2, 3, 8, 1000] {
+            let mut output = vec![0xaa; packed_len(&frame).unwrap()];
+            write_packed_with_threads(&frame, &mut output, threads).unwrap();
+            assert!(output == serial, "{threads} threads");
+        }
     }
 }
