@@ -39,6 +39,9 @@ internal Rust library crate.
 - The product name is spelled **RustShot** in all dialogs, menus, and messages.
 - Saving a PNG is faster: about 2.2x at the default setting and 2.6x at the fast setting on a
   3840x2160 screenshot, with files about 6-8% smaller.
+- Including the mouse pointer in a capture (on by default) no longer copies the whole screen
+  through a GDI bitmap twice; only the pixels under the pointer are touched, which takes the
+  pointer step from tens of milliseconds to well under one at 4K.
 
 ### Fixed
 
