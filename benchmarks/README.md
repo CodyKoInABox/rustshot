@@ -144,6 +144,11 @@ cargo run --release --example perf_bench -- 4K --markdown
 real screenshots and photos, because synthetic gradients say little about compression
 (`cargo run --release --example png_bench -- <dir> [width height] [filter]`).
 
+`examples/mem_stages.rs` starts a built `rustshot.exe`, opens the region overlay with the hotkey
+message, drags a selection, closes it, repeats, and prints private bytes, working set and peak
+working set after every stage (`cargo run --release --example mem_stages -- target\release\rustshot.exe 3`).
+It needs an interactive desktop; the `Performance` job runs it and adds the table to its summary.
+
 The informational `Performance` workflow (`.github/workflows/perf.yml`) builds the release
 executable on `windows-latest` and writes its size plus a `--quick` benchmark run to the job
 summary for every pull request and push to `main`. Shared runners are noisy, so treat those

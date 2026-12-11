@@ -1933,6 +1933,7 @@ dependencies = [
  "anyhow",
  "crc32fast",
  "directories",
+ "fdeflate",
  "flate2",
  "fontdue",
  "global-hotkey",

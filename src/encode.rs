@@ -14,7 +14,7 @@ use thiserror::Error;
 use crate::{
     config::{Config, PngCompression as ConfigPngCompression, ScreenshotFormat},
     frame::Frame,
-    png_parallel::{encode_png, Filtering, Pixels, Settings},
+    png_parallel::{encode_png, Compression, Filtering, Pixels, Settings},
 };
 
 const TEMP_FILE_ATTEMPTS: usize = 32;
@@ -158,7 +158,7 @@ pub fn encode(frame: &Frame, options: EncodeOptions) -> Result<Vec<u8>, EncodeEr
                     frame.height(),
                     pixels,
                     Settings {
-                        level: 6,
+                        compression: Compression::Zlib(6),
                         threads: png_threads(),
                         filtering: Filtering::Adaptive,
                     },
@@ -168,7 +168,7 @@ pub fn encode(frame: &Frame, options: EncodeOptions) -> Result<Vec<u8>, EncodeEr
                     frame.height(),
                     pixels,
                     Settings {
-                        level: 9,
+                        compression: Compression::Zlib(9),
                         threads: png_threads(),
                         filtering: Filtering::Adaptive,
                     },
@@ -190,19 +190,36 @@ pub fn encode(frame: &Frame, options: EncodeOptions) -> Result<Vec<u8>, EncodeEr
 
 /// Encodes an opaque PNG for the clipboard's registered "PNG" format.
 ///
-/// Copy latency matters more than size here. Bands are filtered with Sub only and deflated
-/// at zlib level 1 across `threads` threads, which on a 3840x2160 screenshot is faster than
-/// the png crate's single-threaded fdeflate mode (in this build, 2-3x with 4 threads) and
-/// also writes smaller files on UI content. Alpha is dropped inside the workers: the PNG is
-/// plain 8-bit RGB, matching the opaque DIB published alongside.
+/// Copy latency matters more than size here. With two or more `threads`, bands are filtered
+/// with Sub only and compressed with fdeflate (literals and zero runs, no matching). On a
+/// 3840x2160 corpus under Wine that is 1.5x to 1.8x faster in total than zlib level 1 bands at
+/// 1, 2, 4 and 8 threads, and 1.9x to 4.5x faster than the png crate at 2 to 8 threads; the
+/// files are about a third larger than zlib level 1 on UI content. Alpha is dropped inside the
+/// workers: the PNG is plain 8-bit RGB, matching the opaque DIB published alongside.
+///
+/// With a single thread the banding only adds work (the RGBA to RGB repack, which measured
+/// 5% to 20% slower on Windows), so the png crate's single-threaded fdeflate path is used, as
+/// it was before the banded writer.
 #[must_use]
 pub fn encode_clipboard_png(frame: &Frame, threads: usize) -> Vec<u8> {
+    // The png crate path keeps alpha, so it is only taken for opaque frames, where both agree.
+    if threads <= 1 && is_opaque(frame.rgba()) {
+        if let Ok(png) = write_png(
+            frame,
+            frame.rgba(),
+            png::ColorType::Rgba,
+            png::Compression::Fast,
+            png::Filter::Sub,
+        ) {
+            return png;
+        }
+    }
     encode_png(
         frame.width(),
         frame.height(),
         Pixels::OpaqueRgba(frame.rgba()),
         Settings {
-            level: 1,
+            compression: Compression::Fdeflate,
             threads,
             filtering: Filtering::Sub,
         },
@@ -622,6 +639,21 @@ mod tests {
         let encoded = encode(&frame(), EncodeOptions::default()).unwrap();
         let chunks = png_chunks(&encoded);
         assert_eq!(chunks[0].1[9], 6, "color type RGBA");
+    }
+
+    #[test]
+    fn clipboard_png_is_identical_in_pixels_for_one_and_many_threads() {
+        for source in [opaque_frame(), frame()] {
+            let decode = |png: &[u8]| {
+                image::load_from_memory_with_format(png, image::ImageFormat::Png)
+                    .unwrap()
+                    .to_rgba8()
+                    .into_raw()
+            };
+            let one = decode(&encode_clipboard_png(&source, 1));
+            assert_eq!(one, decode(&encode_clipboard_png(&source, 2)));
+            assert_eq!(one, decode(&encode_clipboard_png(&source, 4)));
+        }
     }
 
     #[test]

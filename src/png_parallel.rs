@@ -20,11 +20,14 @@ use std::{
     thread,
 };
 
-use flate2::{Compress, Compression, FlushCompress, Status};
+use flate2::{Compress, FlushCompress, Status};
 
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 /// Raw (unfiltered) bytes per band. Smaller bands balance uneven content
 /// better, larger bands lose less history across band edges.
+/// Filtered bytes handed to fdeflate at a time, small enough to stay in cache.
+const FDEFLATE_CHUNK: usize = 64 * 1024;
+
 const BAND_BYTES: usize = 1 << 20;
 /// Longest IDAT chunk written. Any size up to 2^31-1 is legal; this keeps
 /// streaming decoders happy.
@@ -84,11 +87,21 @@ pub enum Filtering {
     Sub,
 }
 
+/// The deflate engine for [`encode_png`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Compression {
+    /// zlib (miniz_oxide) at a level in 1..=9.
+    Zlib(u8),
+    /// fdeflate's ultra-fast mode: one fixed Huffman table with literals and zero runs only. Roughly
+    /// twice as fast as zlib level 1 per thread, but larger files on most content, so it
+    /// suits few cores where the threads cannot make up the difference.
+    Fdeflate,
+}
+
 /// Compression settings for [`encode_png`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Settings {
-    /// zlib level in 1..=9.
-    pub level: u8,
+    pub compression: Compression,
     /// Worker cap, clamped to the number of bands. The output does not depend on it.
     pub threads: usize,
     pub filtering: Filtering,
@@ -97,7 +110,21 @@ pub struct Settings {
 /// Encodes 8-bit pixels as a PNG tagged sRGB (perceptual).
 #[must_use]
 pub fn encode_png(width: u32, height: u32, pixels: Pixels<'_>, settings: Settings) -> Vec<u8> {
-    let Settings { level, threads, .. } = settings;
+    encode_png_with_band_bytes(width, height, pixels, settings, BAND_BYTES)
+}
+
+fn encode_png_with_band_bytes(
+    width: u32,
+    height: u32,
+    pixels: Pixels<'_>,
+    settings: Settings,
+    band_bytes: usize,
+) -> Vec<u8> {
+    let Settings {
+        compression,
+        threads,
+        ..
+    } = settings;
     let source_stride = width as usize * pixels.source_bytes();
     let stride = width as usize * pixels.stored_bytes();
     let rows = height as usize;
@@ -107,27 +134,31 @@ pub fn encode_png(width: u32, height: u32, pixels: Pixels<'_>, settings: Setting
         "pixel buffer size mismatch"
     );
 
-    let band_rows = (BAND_BYTES / stride.max(1)).clamp(1, rows.max(1));
+    let band_rows = (band_bytes / stride.max(1)).clamp(1, rows.max(1));
     let band_count = rows.div_ceil(band_rows).max(1);
     let workers = threads.clamp(1, band_count);
 
     let results: Mutex<Vec<Option<Band>>> = Mutex::new((0..band_count).map(|_| None).collect());
     let next = AtomicUsize::new(0);
-    let work = || loop {
-        let index = next.fetch_add(1, Ordering::Relaxed);
-        if index >= band_count {
-            break;
+    let work = || {
+        let mut buffer = Vec::new();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            if index >= band_count {
+                break;
+            }
+            let first = index * band_rows;
+            let last = (first + band_rows).min(rows);
+            let band = compress_band(
+                pixels,
+                width as usize,
+                first..last,
+                settings,
+                index + 1 == band_count,
+                &mut buffer,
+            );
+            results.lock().unwrap_or_else(|e| e.into_inner())[index] = Some(band);
         }
-        let first = index * band_rows;
-        let last = (first + band_rows).min(rows);
-        let band = compress_band(
-            pixels,
-            width as usize,
-            first..last,
-            settings,
-            index + 1 == band_count,
-        );
-        results.lock().unwrap_or_else(|e| e.into_inner())[index] = Some(band);
     };
     if workers == 1 {
         work();
@@ -140,24 +171,24 @@ pub fn encode_png(width: u32, height: u32, pixels: Pixels<'_>, settings: Setting
         });
     }
 
-    let bands = results.into_inner().unwrap_or_else(|e| e.into_inner());
-    let mut zlib = Vec::with_capacity(
-        bands
-            .iter()
-            .flatten()
-            .map(|b| b.deflate.len())
-            .sum::<usize>()
-            + 6,
-    );
-    zlib.extend_from_slice(&zlib_header(level));
+    let bands: Vec<Band> = results
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+        .into_iter()
+        .flatten()
+        .collect();
     let mut adler = 1_u32;
-    for band in bands.into_iter().flatten() {
-        zlib.extend_from_slice(&band.deflate);
+    for band in &bands {
         adler = adler32_combine(adler, band.adler, band.raw_len);
     }
-    zlib.extend_from_slice(&adler.to_be_bytes());
+    let header = zlib_header(compression);
+    let trailer = adler.to_be_bytes();
+    let pieces = std::iter::once(&header[..])
+        .chain(bands.iter().map(|band| &band.deflate[..]))
+        .chain(std::iter::once(&trailer[..]));
+    let zlib_len = 6 + bands.iter().map(|b| b.deflate.len()).sum::<usize>();
 
-    let mut out = Vec::with_capacity(zlib.len() + zlib.len() / IDAT_MAX * 12 + 128);
+    let mut out = Vec::with_capacity(zlib_len + zlib_len / IDAT_MAX * 12 + 128);
     out.extend_from_slice(PNG_SIGNATURE);
     let mut ihdr = [0_u8; 13];
     ihdr[..4].copy_from_slice(&width.to_be_bytes());
@@ -166,9 +197,7 @@ pub fn encode_png(width: u32, height: u32, pixels: Pixels<'_>, settings: Setting
     ihdr[9] = pixels.color_type();
     write_chunk(&mut out, *b"IHDR", &ihdr);
     write_chunk(&mut out, *b"sRGB", &[0]);
-    for chunk in zlib.chunks(IDAT_MAX) {
-        write_chunk(&mut out, *b"IDAT", chunk);
-    }
+    write_idat_chunks(&mut out, pieces);
     write_chunk(&mut out, *b"IEND", &[]);
     out
 }
@@ -185,28 +214,186 @@ fn compress_band(
     rows: std::ops::Range<usize>,
     settings: Settings,
     is_last: bool,
+    buffer: &mut Vec<u8>,
 ) -> Band {
     let Settings {
-        level, filtering, ..
+        compression,
+        filtering,
+        ..
     } = settings;
+    let stride = width * pixels.stored_bytes();
+    let raw_len = rows.len() * (stride + 1);
+    match compression {
+        Compression::Zlib(level) => {
+            // The whole band is filtered first, then deflated in one go.
+            buffer.clear();
+            buffer.reserve(raw_len);
+            filter_band(
+                pixels,
+                width,
+                rows,
+                filtering,
+                buffer,
+                usize::MAX,
+                &mut |_| {},
+            );
+            let deflate = deflate_zlib(buffer, level, is_last);
+            let mut hasher = simd_adler32::Adler32::new();
+            hasher.write(buffer);
+            Band {
+                deflate,
+                adler: hasher.finish(),
+                raw_len,
+            }
+        }
+        Compression::Fdeflate => {
+            // Rows are filtered a chunk at a time and deflated while still in cache.
+            let mut compressor =
+                fdeflate::Compressor::new(SkipHeader::new(Vec::with_capacity(raw_len / 2 + 128)))
+                    .expect("in-memory fdeflate cannot fail");
+            filter_band(
+                pixels,
+                width,
+                rows,
+                filtering,
+                buffer,
+                FDEFLATE_CHUNK,
+                &mut |chunk| {
+                    compressor
+                        .write_data(chunk)
+                        .expect("in-memory fdeflate cannot fail");
+                },
+            );
+            let mut stream = compressor
+                .finish()
+                .expect("in-memory fdeflate cannot fail")
+                .0;
+            let trailer = stream.len() - 4;
+            let adler = u32::from_be_bytes(stream[trailer..].try_into().expect("four bytes"));
+            stream.truncate(trailer);
+            Band {
+                deflate: splice_fdeflate(stream, is_last),
+                adler,
+                raw_len,
+            }
+        }
+    }
+}
+
+/// Filters `rows` into `buffer`. Whenever it holds `flush_at` bytes or more, `sink` receives
+/// the bytes and the buffer is emptied; whatever is left at the end goes to `sink` too, except
+/// that with `usize::MAX` the whole band stays in `buffer` and `sink` is never called.
+fn filter_band(
+    pixels: Pixels<'_>,
+    width: usize,
+    rows: std::ops::Range<usize>,
+    filtering: Filtering,
+    buffer: &mut Vec<u8>,
+    flush_at: usize,
+    sink: &mut dyn FnMut(&[u8]),
+) {
     let bpp = pixels.stored_bytes();
     let stride = width * bpp;
-    let mut filtered = Vec::with_capacity(rows.len() * (stride + 1));
-    let mut scratch = FilterScratch::new(stride);
-    let mut previous = vec![0_u8; stride];
-    let mut current = vec![0_u8; stride];
-    // The row above the band was not filtered here, but it is the filter's reference.
-    let first = rows.start;
-    if first > 0 {
-        load_row(pixels, width, first - 1, &mut previous);
+    let mut flush = |buffer: &mut Vec<u8>, force: bool| {
+        if flush_at != usize::MAX && (force || buffer.len() >= flush_at) && !buffer.is_empty() {
+            sink(buffer);
+            buffer.clear();
+        }
+    };
+    if filtering == Filtering::Sub {
+        // Sub needs no row above, so each row is filtered straight into the output. Rows that
+        // already have the PNG layout are read in place, the others are repacked first.
+        let mut packed = match pixels {
+            Pixels::OpaqueRgba(_) => vec![0_u8; stride],
+            _ => Vec::new(),
+        };
+        for row in rows {
+            let source = match pixels {
+                Pixels::Rgb(samples) | Pixels::Rgba(samples) => {
+                    &samples[row * stride..(row + 1) * stride]
+                }
+                Pixels::OpaqueRgba(_) => {
+                    load_row(pixels, width, row, &mut packed);
+                    &packed[..]
+                }
+            };
+            buffer.push(1);
+            buffer.extend_from_slice(&source[..bpp]);
+            buffer.extend(
+                source[bpp..]
+                    .iter()
+                    .zip(source)
+                    .map(|(&value, &left)| value.wrapping_sub(left)),
+            );
+            flush(buffer, false);
+        }
+    } else {
+        let mut scratch = FilterScratch::new(stride);
+        let mut previous = vec![0_u8; stride];
+        let mut current = vec![0_u8; stride];
+        // The row above the band was not filtered here, but it is the filter's reference.
+        let first = rows.start;
+        if first > 0 {
+            load_row(pixels, width, first - 1, &mut previous);
+        }
+        for row in rows {
+            load_row(pixels, width, row, &mut current);
+            scratch.filter_row(filtering, bpp, &previous, &current, buffer);
+            std::mem::swap(&mut previous, &mut current);
+            flush(buffer, false);
+        }
     }
-    for row in rows.clone() {
-        load_row(pixels, width, row, &mut current);
-        scratch.filter_row(filtering, bpp, &previous, &current, &mut filtered);
-        std::mem::swap(&mut previous, &mut current);
+    flush(buffer, true);
+}
+
+/// A writer that drops the first two bytes (fdeflate's zlib header).
+struct SkipHeader(Vec<u8>, usize);
+
+impl SkipHeader {
+    fn new(inner: Vec<u8>) -> Self {
+        Self(inner, 2)
+    }
+}
+
+impl std::io::Write for SkipHeader {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let skip = self.1.min(bytes.len());
+        self.1 -= skip;
+        self.0.extend_from_slice(&bytes[skip..]);
+        Ok(bytes.len())
     }
 
-    let mut compressor = Compress::new(Compression::new(u32::from(level)), false);
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Copies row `row` into `out` in the stored layout (dropping alpha when asked).
+fn load_row(pixels: Pixels<'_>, width: usize, row: usize, out: &mut [u8]) {
+    match pixels {
+        Pixels::Rgb(samples) => {
+            out.copy_from_slice(&samples[row * width * 3..(row + 1) * width * 3]);
+        }
+        Pixels::Rgba(samples) => {
+            out.copy_from_slice(&samples[row * width * 4..(row + 1) * width * 4]);
+        }
+        Pixels::OpaqueRgba(samples) => {
+            let source = &samples[row * width * 4..(row + 1) * width * 4];
+            for (rgba, rgb) in source
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<3>().0)
+            {
+                *rgb = [rgba[0], rgba[1], rgba[2]];
+            }
+        }
+    }
+}
+
+/// Raw deflate of one band, ending in a sync flush unless it is the last band.
+fn deflate_zlib(filtered: &[u8], level: u8, is_last: bool) -> Vec<u8> {
+    let mut compressor = Compress::new(flate2::Compression::new(u32::from(level)), false);
     let mut deflate = Vec::with_capacity(filtered.len() / 4 + 64);
     let flush = if is_last {
         FlushCompress::Finish
@@ -235,42 +422,47 @@ fn compress_band(
             break;
         }
     }
-    let adler = {
-        let mut hasher = simd_adler32::Adler32::new();
-        hasher.write(&filtered);
-        hasher.finish()
+    deflate
+}
+
+/// Turns one fdeflate band (header and Adler-32 already cut off) into a piece that
+/// concatenates with the next band.
+///
+/// fdeflate writes one dynamic-Huffman block marked final, an end-of-block code and zero
+/// padding to a byte. For every band but the last the final flag is cleared and an empty
+/// stored block (the marker a zlib sync flush emits) is appended, so the next band starts on a
+/// byte boundary. The end-of-block code ends in a 1 bit, so the last set bit of the stream
+/// gives the exact padding length, which decides whether the stored block's 3-bit header
+/// needs one more byte.
+fn splice_fdeflate(mut stream: Vec<u8>, is_last: bool) -> Vec<u8> {
+    if is_last {
+        return stream;
+    }
+    debug_assert_eq!(stream[0] & 1, 1, "fdeflate marks its only block final");
+    stream[0] &= !1;
+    if end_padding_bits(&stream) < 3 {
+        stream.push(0);
+    }
+    stream.extend_from_slice(&[0, 0, 0xff, 0xff]);
+    stream
+}
+
+/// Zero bits that pad a raw deflate block to a byte boundary.
+fn end_padding_bits(stream: &[u8]) -> usize {
+    let last = stream
+        .iter()
+        .rposition(|&byte| byte != 0)
+        .expect("the end-of-block code ends in a set bit");
+    let bits = last * 8 + (8 - stream[last].leading_zeros() as usize);
+    (8 - bits % 8) % 8
+}
+
+fn zlib_header(compression: Compression) -> [u8; 2] {
+    let level = match compression {
+        Compression::Zlib(level) => level,
+        // fdeflate's own header: fastest-compression hint.
+        Compression::Fdeflate => 0,
     };
-    Band {
-        deflate,
-        adler,
-        raw_len: filtered.len(),
-    }
-}
-
-/// Copies row `row` into `out` in the stored layout (dropping alpha when asked).
-fn load_row(pixels: Pixels<'_>, width: usize, row: usize, out: &mut [u8]) {
-    match pixels {
-        Pixels::Rgb(samples) => {
-            out.copy_from_slice(&samples[row * width * 3..(row + 1) * width * 3]);
-        }
-        Pixels::Rgba(samples) => {
-            out.copy_from_slice(&samples[row * width * 4..(row + 1) * width * 4]);
-        }
-        Pixels::OpaqueRgba(samples) => {
-            let source = &samples[row * width * 4..(row + 1) * width * 4];
-            for (rgba, rgb) in source
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(out.as_chunks_mut::<3>().0)
-            {
-                *rgb = [rgba[0], rgba[1], rgba[2]];
-            }
-        }
-    }
-}
-
-fn zlib_header(level: u8) -> [u8; 2] {
     // CMF: deflate with a 32 KiB window. FLG's top bits only hint the level;
     // the low 5 bits make the pair a multiple of 31.
     let cmf = 0x78_u16;
@@ -306,6 +498,39 @@ fn adler32_combine(first: u32, second: u32, second_len: usize) -> u32 {
         sum2 -= ADLER_BASE;
     }
     sum1 | (sum2 << 16)
+}
+
+/// Writes the concatenation of `pieces` as IDAT chunks of at most `IDAT_MAX` bytes, copying
+/// each byte once.
+fn write_idat_chunks<'a>(out: &mut Vec<u8>, pieces: impl Iterator<Item = &'a [u8]>) {
+    let mut open: Option<usize> = None;
+    let finish = |out: &mut Vec<u8>, start: usize| {
+        let len = out.len() - start - 8;
+        out[start..start + 4].copy_from_slice(&(len as u32).to_be_bytes());
+        let crc = crc32fast::hash(&out[start + 4..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    };
+    for mut piece in pieces {
+        while !piece.is_empty() {
+            let start = *open.get_or_insert_with(|| {
+                let start = out.len();
+                out.extend_from_slice(&[0, 0, 0, 0]);
+                out.extend_from_slice(b"IDAT");
+                start
+            });
+            let room = IDAT_MAX - (out.len() - start - 8);
+            let (now, rest) = piece.split_at(piece.len().min(room));
+            out.extend_from_slice(now);
+            piece = rest;
+            if out.len() - start - 8 == IDAT_MAX {
+                finish(out, start);
+                open = None;
+            }
+        }
+    }
+    if let Some(start) = open {
+        finish(out, start);
+    }
 }
 
 fn write_chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
@@ -432,7 +657,7 @@ mod tests {
 
     fn settings(level: u8, threads: usize) -> Settings {
         Settings {
-            level,
+            compression: Compression::Zlib(level),
             threads,
             filtering: Filtering::Adaptive,
         }
@@ -468,8 +693,9 @@ mod tests {
 
     #[test]
     fn zlib_header_is_valid() {
+        assert_eq!(zlib_header(Compression::Fdeflate), [0x78, 0x01]);
         for level in 1..=9 {
-            let [cmf, flg] = zlib_header(level);
+            let [cmf, flg] = zlib_header(Compression::Zlib(level));
             assert_eq!(cmf & 0x0f, 8);
             assert_eq!((u16::from(cmf) * 256 + u16::from(flg)) % 31, 0);
         }
@@ -538,7 +764,7 @@ mod tests {
             .collect();
         for filtering in [Filtering::Adaptive, Filtering::Sub] {
             let settings = Settings {
-                level: 1,
+                compression: Compression::Zlib(1),
                 threads: 3,
                 filtering,
             };
@@ -550,6 +776,126 @@ mod tests {
                 .flat_map(|p| [p[0], p[1], p[2], 255])
                 .collect();
             assert_eq!(decode(&from_rgba), (width, height, expected));
+        }
+    }
+
+    /// Content with long zero runs, flat areas and noise, so fdeflate's run coding and literals
+    /// both appear in the same band.
+    fn runs_and_noise(len: usize, seed: u32) -> Vec<u8> {
+        let mut state = seed | 1;
+        (0..len)
+            .map(|i| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                match (i / 61 + seed as usize) % 4 {
+                    0 => 0,
+                    1 => (i / 7) as u8,
+                    _ => (state >> 24) as u8,
+                }
+            })
+            .collect()
+    }
+
+    fn fdeflate_settings(threads: usize) -> Settings {
+        Settings {
+            compression: Compression::Fdeflate,
+            threads,
+            filtering: Filtering::Sub,
+        }
+    }
+
+    #[test]
+    fn fdeflate_bands_splice_into_a_valid_stream_for_every_padding() {
+        // Tiny bands and many image shapes make the end-of-block code land on every bit
+        // offset, so each padding length (0 to 7 bits) is spliced at least once.
+        let mut seen = [false; 8];
+        for width in 1..=40_u32 {
+            for height in [2_u32, 3, 7, 19] {
+                let pixels =
+                    runs_and_noise(width as usize * height as usize * 3, width * 31 + height);
+                let png = encode_png_with_band_bytes(
+                    width,
+                    height,
+                    Pixels::Rgb(&pixels),
+                    fdeflate_settings(3),
+                    width as usize * 3 * 2,
+                );
+                let expected: Vec<u8> = pixels
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .flat_map(|p| [p[0], p[1], p[2], 255])
+                    .collect();
+                assert_eq!(decode(&png), (width, height, expected), "{width}x{height}");
+                let mut reader = png::Decoder::new(std::io::Cursor::new(&png))
+                    .read_info()
+                    .unwrap();
+                let mut buffer = vec![0; reader.output_buffer_size().unwrap()];
+                reader.next_frame(&mut buffer).unwrap();
+                assert_eq!(buffer, pixels);
+                reader.finish().unwrap();
+                seen[padding_of_first_band(width, &pixels)] = true;
+            }
+        }
+        assert!(seen.iter().all(|&hit| hit), "paddings covered: {seen:?}");
+    }
+
+    /// Padding of the first band (two rows) as the encoder produces it.
+    fn padding_of_first_band(width: u32, pixels: &[u8]) -> usize {
+        let stride = width as usize * 3;
+        let mut filtered = Vec::new();
+        let mut scratch = FilterScratch::new(stride);
+        let zero = vec![0; stride];
+        scratch.filter_row(Filtering::Sub, 3, &zero, &pixels[..stride], &mut filtered);
+        scratch.filter_row(
+            Filtering::Sub,
+            3,
+            &pixels[..stride],
+            &pixels[stride..2 * stride],
+            &mut filtered,
+        );
+        let mut compressor = fdeflate::Compressor::new(SkipHeader::new(Vec::new())).unwrap();
+        compressor.write_data(&filtered).unwrap();
+        let mut stream = compressor.finish().unwrap().0;
+        stream.truncate(stream.len() - 4);
+        end_padding_bits(&stream)
+    }
+
+    #[test]
+    fn fdeflate_output_is_independent_of_thread_count_and_round_trips() {
+        let (width, height) = (1800_u32, 800_u32);
+        let pixels = runs_and_noise(width as usize * height as usize * 4, 9);
+        let expected: Vec<u8> = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect();
+        let reference = encode_png(
+            width,
+            height,
+            Pixels::OpaqueRgba(&pixels),
+            fdeflate_settings(1),
+        );
+        assert_eq!(decode(&reference), (width, height, expected));
+        for threads in [2, 4, 8] {
+            let png = encode_png(
+                width,
+                height,
+                Pixels::OpaqueRgba(&pixels),
+                fdeflate_settings(threads),
+            );
+            assert!(png == reference, "{threads} threads");
+        }
+    }
+
+    #[test]
+    fn fdeflate_handles_all_zero_and_one_pixel_images() {
+        for (width, height) in [(1_u32, 1_u32), (64, 64), (2000, 600)] {
+            let pixels = vec![0_u8; width as usize * height as usize * 3];
+            let png = encode_png(width, height, Pixels::Rgb(&pixels), fdeflate_settings(4));
+            let (w, h, rgba) = decode(&png);
+            assert_eq!((w, h), (width, height));
+            assert!(rgba.as_chunks::<4>().0.iter().all(|p| *p == [0, 0, 0, 255]));
         }
     }
 }
