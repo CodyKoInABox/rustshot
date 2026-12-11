@@ -15,6 +15,7 @@ Idle
                                                |-- Save As --> Idle
                                                |-- Copy ----> Idle
                                                |-- Print ---> Idle
+                                               |-- Pin -----> Idle (the pin window stays)
                                                `-- Cancel --> Idle
 ```
 
@@ -64,6 +65,19 @@ captured pixels and clipboard contents are never logged.
   delay-rendered `CF_HDROP` and `Preferred DropEffect`. `shutdown` destroys the owner window so
   `WM_RENDERALLFORMATS` writes delayed data before exit.
 - `platform/windows/print`: native printer selection and aspect-fit raster printing.
+- `platform/windows/pin`: pinned screenshots, one borderless topmost popup window per pin on the
+  UI thread. The pin owns its pixels as a single top-down 32-bit DIB section (no second copy of the
+  frame) and GDI paints from it with `BitBlt` at 100% and `StretchBlt` otherwise: nearest while
+  enlarging or while the wheel is turning, halftone once it rests (a one-shot 150 ms timer that is
+  killed again; nothing else ever runs while a pin is idle). The window is in physical pixels, so
+  it appears at the capture's size and place under PerMonitorV2, and 100% is one image pixel per
+  screen pixel (`WM_DPICHANGED` is ignored, so a pin dragged to a monitor with another scale
+  keeps its pixel size). Hit testing answers `HTCAPTION`, so Windows runs the drag, and a double click
+  on it closes the pin. Copy and Save As rebuild the original frame from the DIB and go to the app
+  over the event-loop proxy, which owns the clipboard options and the save dialog. The context menu
+  is a plain popup menu, so it follows the process-wide dark menu mode the tray menu already sets.
+  Closing is posted, never done inside a handler, so the window state is only freed in
+  `WM_NCDESTROY`.
 - `platform/windows/autostart`: optional per-user `Run` startup entry, `StartupApproved` handling,
   and stored-path refresh for portable installs. The registry is its source of truth.
 - `overlay`: region selection, handles, annotation gestures, toolbar, and object manipulation.
