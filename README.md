@@ -25,9 +25,25 @@ low-overhead tray operation.
 
 ## Download
 
-RustShot is distributed through [GitHub Releases](https://github.com/CodyKoInABox/rustshot/releases)
-as a portable 64-bit Windows application. No installer is required: extract the ZIP and run
+RustShot is distributed through [GitHub Releases](https://github.com/CodyKoInABox/rustshot/releases/latest)
+as a portable 64-bit Windows application. The latest published release is v1.0.0. Changes listed
+under *Unreleased* in the [changelog](CHANGELOG.md), such as the clipboard fixes, launch at Windows
+startup, and the redesigned Settings and tray, ship with the next release. No installer is required: extract the ZIP and run
 `rustshot.exe` on Windows 10 or Windows 11.
+
+## What's new since v1.0.0
+
+These changes are on `main` and ship with the next release:
+
+- Copy puts a PNG and a classic bitmap on the clipboard, which fixes screenshots that pasted
+  transparent, flipped, or shifted ([#5](https://github.com/CodyKoInABox/rustshot/issues/5)).
+  Optionally, it can also offer the screenshot as a file (a checkbox in Settings).
+- Optional launch at Windows startup.
+- Redesigned Settings dialog and tray menu, with quick toggles, a configurable left-click action,
+  friendly shortcut labels, and a first-run tip.
+- Faster PNG saving, faster release builds overall, and less repainting while dragging a selection.
+
+See the [changelog](CHANGELOG.md) for details.
 
 ## Highlights
 
@@ -36,7 +52,7 @@ as a portable 64-bit Windows application. No installer is required: extract the 
 - Pen, highlighter, line, arrow, rectangle, ellipse, text, and callout tools.
 - Secure redaction, pixelation, crop, object editing, and undo/redo.
 - Lossless clipboard export (PNG plus a classic bitmap, so it pastes into any app), PNG/JPEG saving,
-  and native printing.
+  and native printing. *(Clipboard formats improved since v1.0.0; see the next release.)*
 - Optional automatic copy and automatic save after region selection.
 - Configurable global shortcuts and remembered editor preferences.
 - Native Windows interface with no browser or webview runtime.
