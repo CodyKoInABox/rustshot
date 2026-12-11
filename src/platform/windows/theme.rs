@@ -517,6 +517,19 @@ mod tests {
     }
 
     #[test]
+    fn updating_the_menu_theme_is_harmless_whatever_the_exports_do() {
+        // Looks up uxtheme ordinals 135/136 for real; an absent or odd export must not crash.
+        for mode in [
+            ThemeMode::Dark,
+            ThemeMode::Light,
+            ThemeMode::System,
+            ThemeMode::System,
+        ] {
+            update_menu_theme(mode);
+        }
+    }
+
+    #[test]
     fn the_live_system_can_be_queried() {
         // Values depend on the machine; the calls must simply work and agree with themselves.
         let build = windows_build();
