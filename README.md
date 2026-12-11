@@ -50,10 +50,16 @@ RustShot starts in the system tray. The default shortcuts are:
 | `Ctrl+Shift+F10` | Select and edit a region |
 | `Ctrl+Shift+F11` | Capture and save the current monitor |
 
-The tray menu provides capture commands, the screenshots folder, settings, launch at Windows
-startup, diagnostics, and quit.
+The tray tooltip shows your current shortcuts. Left-clicking the tray icon starts a region capture
+by default; **Settings** can change that to a full-screen capture or to opening the tray menu.
+The tray menu provides capture commands (with their shortcuts), the screenshots folder, settings,
+quick toggles for automatic copy, automatic save, and launch at Windows startup, diagnostics, and
+quit. Settings and Quit are disabled while a capture is in progress.
 Shortcuts, output format, monitor scope, cursor capture, automatic copy, and automatic save are all
-configurable from **Settings**.
+configurable from **Settings**, which is grouped into General, Keyboard shortcuts, Capture, and
+Saving and image quality. It follows the Windows message font and scales with display DPI, and
+works from the keyboard: Tab moves between controls, underlined letters are Alt shortcuts, Enter
+saves, and Esc cancels.
 
 ## Region editor
 
@@ -93,6 +99,7 @@ Supported settings include:
 - PNG compression and JPEG quality;
 - automatic region copy and save;
 - launch at Windows startup (off by default);
+- what a left-click on the tray icon does (region capture by default);
 - autosave destination; and
 - last-used editor tool, color, and stroke width.
 

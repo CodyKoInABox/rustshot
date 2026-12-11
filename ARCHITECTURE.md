@@ -24,6 +24,11 @@ settings dialog has its own UI thread and submits validated candidates back to t
 hotkey replacement and atomic persistence complete before the dialog reports success. The app
 ignores repeated capture shortcuts until the current capture or settings session ends.
 
+The tray menu items live in a thread-local on the event-loop thread. The tray click handler runs
+before Windows shows the menu, so it refreshes check marks, shortcut text, and the enabled state
+(Settings and Quit are disabled while busy) from a few atomics that mirror app state. Left-click
+behavior comes from `tray_left_click`; the menu only opens on left-click in "Show the menu" mode.
+
 A named Windows mutex prevents more than one RustShot tray process from running in the same login
 session. The process also maintains a bounded local diagnostic log. On request, the tray generates a
 plain-text support report from version, architecture, non-secret settings, paths, and recent errors;
@@ -42,7 +47,12 @@ captured pixels and clipboard contents are never logged.
 - `platform/windows/autostart`: optional per-user `Run` startup entry, `StartupApproved` handling,
   and stored-path refresh for portable installs. The registry is its source of truth.
 - `overlay`: region selection, handles, annotation gestures, toolbar, and object manipulation.
-- `settings`: native Windows settings dialog, control validation, and folder-picker bridge.
+- `settings`: native Windows settings dialog, control validation, and folder-picker bridge. Its
+  controls are created at runtime from a declarative `layout::Spec` (no resource template), so
+  sizes follow the message font and window DPI. `settings/native` holds the Win32 plumbing: the
+  in-memory dialog template, per-window DPI and font handling, and `WM_DPICHANGED` relayout.
+- `layout`: pure, unit-tested dialog layout engine (dialog units, groups, rows, tab order,
+  mnemonics) with no Windows dependency.
 - `app`: tray lifecycle, workers, automatic region actions, preference persistence, and exports.
 - `single_instance`: per-session named-mutex ownership for the tray process.
 - `diagnostics`: bounded local error logging and on-demand support-report generation.

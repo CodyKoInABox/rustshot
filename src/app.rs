@@ -3,6 +3,7 @@
 use std::{
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicBool, Ordering},
     thread,
 };
 
@@ -10,7 +11,7 @@ use anyhow::{Context, Result};
 use global_hotkey::{hotkey::HotKey, GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use rustshot::{
-    config::{config_path, Config, ConfigError, MonitorScope},
+    config::{config_path, Config, ConfigError, MonitorScope, TrayLeftClick},
     encode::{encode_and_save_atomic, encode_and_save_replace_atomic, EncodeOptions, OutputFormat},
     frame::Frame,
     platform::windows::{
@@ -49,11 +50,35 @@ const MENU_OPEN_SETTINGS: &str = "open-settings";
 const MENU_DIAGNOSTICS: &str = "diagnostics";
 const MENU_QUIT: &str = "quit";
 const MENU_LAUNCH_AT_STARTUP: &str = "launch-at-startup";
+const MENU_AUTO_COPY: &str = "auto-copy";
+const MENU_AUTO_SAVE: &str = "auto-save";
+
+/// App state the tray menu needs at the moment Windows is about to show it.
+///
+/// Windows opens the popup menu inside the tray window procedure, right after
+/// the click event handler returns. Events posted to the event loop would run
+/// only after the menu closed, so the handler refreshes the menu directly from
+/// these flags, which the event loop keeps current.
+static MENU_BUSY: AtomicBool = AtomicBool::new(false);
+static MENU_SETTINGS_OPEN: AtomicBool = AtomicBool::new(false);
+static MENU_AUTO_COPY_ON: AtomicBool = AtomicBool::new(false);
+static MENU_AUTO_SAVE_ON: AtomicBool = AtomicBool::new(false);
+static MENU_ON_LEFT_CLICK: AtomicBool = AtomicBool::new(false);
+
+/// Menu items whose text or state changes after the tray icon is created.
+struct TrayMenuItems {
+    region: MenuItem,
+    fullscreen: MenuItem,
+    settings: MenuItem,
+    auto_copy: CheckMenuItem,
+    auto_save: CheckMenuItem,
+    startup: CheckMenuItem,
+    quit: MenuItem,
+}
 
 thread_local! {
-    /// Tray check item for "Launch at Windows startup". The registry is the
-    /// source of truth; the check mark is refreshed from it.
-    static LAUNCH_AT_STARTUP_ITEM: std::cell::RefCell<Option<CheckMenuItem>> =
+    /// Only the event-loop thread owns the native menu, so only it can update it.
+    static TRAY_MENU: std::cell::RefCell<Option<TrayMenuItems>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -71,11 +96,26 @@ fn launch_at_startup_enabled() -> bool {
     }
 }
 
-fn refresh_launch_at_startup_item() {
-    let enabled = launch_at_startup_enabled();
-    LAUNCH_AT_STARTUP_ITEM.with(|item| {
-        if let Some(item) = item.borrow().as_ref() {
-            item.set_checked(enabled);
+/// Brings the tray menu up to date just before Windows shows it.
+fn refresh_tray_menu() {
+    let busy = MENU_BUSY.load(Ordering::Relaxed);
+    let settings_open = MENU_SETTINGS_OPEN.load(Ordering::Relaxed);
+    let startup = launch_at_startup_enabled();
+    TRAY_MENU.with(|menu| {
+        if let Some(items) = menu.borrow().as_ref() {
+            items.startup.set_checked(startup);
+            items
+                .auto_copy
+                .set_checked(MENU_AUTO_COPY_ON.load(Ordering::Relaxed));
+            items
+                .auto_save
+                .set_checked(MENU_AUTO_SAVE_ON.load(Ordering::Relaxed));
+            items.settings.set_enabled(!busy);
+            items.quit.set_enabled(!busy && !settings_open);
+            // Quick toggles would be overwritten by an open Settings window.
+            items.auto_copy.set_enabled(!settings_open);
+            items.auto_save.set_enabled(!settings_open);
+            items.startup.set_enabled(!settings_open);
         }
     });
 }
@@ -88,7 +128,24 @@ fn toggle_launch_at_startup() {
             &format!("{error:#}"),
         );
     }
-    refresh_launch_at_startup_item();
+}
+
+/// Text for the tray icon tooltip: the click action and both shortcuts.
+fn tray_tooltip(config: &Config) -> String {
+    let click = match config.tray_left_click {
+        TrayLeftClick::Region => "Click: capture a region",
+        TrayLeftClick::FullScreen => "Click: capture the full screen",
+        TrayLeftClick::Menu => "Click: open the menu",
+    };
+    format!(
+        "RustShot\n{click}\nRegion: {}\nFull screen: {}",
+        config.region_shortcut.display_label(),
+        config.fullscreen_shortcut.display_label()
+    )
+}
+
+fn menu_label(name: &str, shortcut: &rustshot::config::Shortcut) -> String {
+    format!("{name}\t{}", shortcut.display_label())
 }
 
 #[derive(Clone, Copy)]
@@ -147,7 +204,7 @@ pub fn run() -> Result<()> {
     );
     event_loop
         .run_app(&mut app)
-        .context("Rustshot's event loop stopped unexpectedly")
+        .context("RustShot's event loop stopped unexpectedly")
 }
 
 fn wire_event_sources(proxy: &EventLoopProxy<AppEvent>) {
@@ -163,6 +220,23 @@ fn wire_event_sources(proxy: &EventLoopProxy<AppEvent>) {
 
     let tray_proxy = proxy.clone();
     TrayIconEvent::set_event_handler(Some(move |event| {
+        // Runs on the event-loop thread inside the tray window procedure, before
+        // Windows shows the menu for this click.
+        if let TrayIconEvent::Click {
+            button,
+            button_state: MouseButtonState::Up,
+            ..
+        } = &event
+        {
+            let opens_menu = match button {
+                TrayMouseButton::Right => true,
+                TrayMouseButton::Left => MENU_ON_LEFT_CLICK.load(Ordering::Relaxed),
+                _ => false,
+            };
+            if opens_menu {
+                refresh_tray_menu();
+            }
+        }
         let _ = tray_proxy.send_event(AppEvent::Tray(event));
     }));
 }
@@ -182,7 +256,7 @@ fn load_initial_config() -> (Config, bool) {
             show_error(
                 "Could not load settings",
                 &format!(
-                    "{error}\n\nRustshot will use safe defaults and will not overwrite the existing configuration until you save Settings. The unreadable file is backed up first."
+                    "{error}\n\nRustShot will use safe defaults and will not overwrite the existing configuration until you save Settings. The unreadable file is backed up first."
                 ),
             );
             (Config::default(), true)
@@ -279,8 +353,11 @@ impl RustshotApp {
 
     fn initialize(&mut self) {
         if self.tray.is_none() {
-            match build_tray_icon() {
-                Ok(tray) => self.tray = Some(tray),
+            match build_tray_icon(&self.config) {
+                Ok(tray) => {
+                    self.tray = Some(tray);
+                    self.mirror_menu_state();
+                }
                 Err(error) => show_error("Could not create tray icon", &error.to_string()),
             }
         }
@@ -290,7 +367,7 @@ impl RustshotApp {
                 Err(error) => show_error(
                     "Could not register shortcuts",
                     &format!(
-                        "{error}\n\nOpen Rustshot settings from the tray and choose different shortcuts."
+                        "{error}\n\nOpen Settings from the RustShot tray menu and choose different shortcuts."
                     ),
                 ),
             }
@@ -298,6 +375,57 @@ impl RustshotApp {
         if self.open_settings_on_start {
             self.open_settings_on_start = false;
             self.open_settings_window();
+        }
+    }
+
+    /// Publishes the state the tray menu reads when it is about to open.
+    fn mirror_menu_state(&self) {
+        MENU_BUSY.store(self.busy || self.overlay.is_some(), Ordering::Relaxed);
+        MENU_SETTINGS_OPEN.store(self.settings_window.is_some(), Ordering::Relaxed);
+        MENU_AUTO_COPY_ON.store(self.config.region_auto_copy, Ordering::Relaxed);
+        MENU_AUTO_SAVE_ON.store(self.config.region_autosave, Ordering::Relaxed);
+        MENU_ON_LEFT_CLICK.store(
+            self.config.tray_left_click == TrayLeftClick::Menu,
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Applies tooltip, click behavior, and shortcut labels after Settings change them.
+    fn sync_tray(&self) {
+        self.mirror_menu_state();
+        if let Some(tray) = &self.tray {
+            let _ = tray.set_tooltip(Some(tray_tooltip(&self.config)));
+            tray.set_show_menu_on_left_click(self.config.tray_left_click == TrayLeftClick::Menu);
+        }
+        TRAY_MENU.with(|menu| {
+            if let Some(items) = menu.borrow().as_ref() {
+                items
+                    .region
+                    .set_text(menu_label("Capture &region", &self.config.region_shortcut));
+                items.fullscreen.set_text(menu_label(
+                    "Capture &full screen",
+                    &self.config.fullscreen_shortcut,
+                ));
+            }
+        });
+    }
+
+    /// Flips a quick toggle from the tray menu and saves it.
+    fn toggle_region_option(&mut self, change: impl FnOnce(&mut Config)) {
+        if self.settings_window.is_some() {
+            return;
+        }
+        let mut updated = self.config.clone();
+        change(&mut updated);
+        // After a failed load the file on disk is not ours to overwrite until
+        // the user saves Settings, so the choice stays in memory.
+        if self.config_recovery {
+            self.config = updated;
+            return;
+        }
+        match self.persist_settings(&updated) {
+            Ok(()) => self.config = updated,
+            Err(error) => show_error("Could not save the setting", &format!("{error:#}")),
         }
     }
 
@@ -435,7 +563,7 @@ impl RustshotApp {
         let extension = default_options.format.extension();
         let file_name = format!("{}.{}", screenshot_stem(), extension);
         let dialog = FileDialog::new()
-            .set_title("Save Rustshot screenshot")
+            .set_title("Save screenshot")
             .set_directory(&self.config.autosave_directory)
             .set_file_name(file_name);
         let dialog = match default_options.format {
@@ -467,7 +595,7 @@ impl RustshotApp {
                 .set_level(MessageLevel::Warning)
                 .set_title("Replace existing screenshot?")
                 .set_description(format!(
-                    "Rustshot will encode this image as .{}.\n\nReplace `{}`?",
+                    "RustShot will save this image as .{}.\n\nReplace `{}`?",
                     selected_format.extension(),
                     destination.display()
                 ))
@@ -588,6 +716,16 @@ impl RustshotApp {
             }
             MENU_OPEN_SETTINGS => self.open_settings_window(),
             MENU_LAUNCH_AT_STARTUP => toggle_launch_at_startup(),
+            MENU_AUTO_COPY => {
+                self.toggle_region_option(|config| {
+                    config.region_auto_copy = !config.region_auto_copy
+                });
+            }
+            MENU_AUTO_SAVE => {
+                self.toggle_region_option(|config| {
+                    config.region_autosave = !config.region_autosave
+                });
+            }
             MENU_DIAGNOSTICS => match diagnostics::write_report(&self.config) {
                 Ok(report) => {
                     let directory = report.parent().unwrap_or_else(|| Path::new("."));
@@ -598,7 +736,7 @@ impl RustshotApp {
                             .set_level(MessageLevel::Info)
                             .set_title("Diagnostic report created")
                             .set_description(format!(
-                                "Rustshot created `{}`. Review it before attaching it to a support request.",
+                                "RustShot saved the report to `{}`. Review it before attaching it to a support request.",
                                 report.display()
                             ))
                             .show();
@@ -609,7 +747,7 @@ impl RustshotApp {
             MENU_QUIT => {
                 if self.busy || self.settings_window.is_some() {
                     show_error(
-                        "Rustshot is busy",
+                        "RustShot is busy",
                         "Finish or cancel the current capture, settings, save, or print operation before quitting.",
                     );
                 } else {
@@ -625,11 +763,8 @@ impl RustshotApp {
             session.window.focus();
             return;
         }
+        // The tray item is disabled while busy; this covers the --settings launch flag.
         if self.busy || self.overlay.is_some() {
-            show_error(
-                "Rustshot is busy",
-                "Finish or cancel the current capture, save, or print operation before opening settings.",
-            );
             return;
         }
 
@@ -655,7 +790,7 @@ impl RustshotApp {
                         }) {
                             if let AppEvent::SettingsApply { responder, .. } = error.0 {
                                 responder.finish(Err(
-                                    "Rustshot's event loop is no longer available".to_owned(),
+                                    "RustShot's event loop is no longer available".to_owned(),
                                 ));
                             }
                         }
@@ -797,23 +932,15 @@ impl ApplicationHandler<AppEvent> for RustshotApp {
             }
             AppEvent::HotKey(_) => {}
             AppEvent::Menu(event) => self.handle_menu(event_loop, &event),
-            AppEvent::Tray(TrayIconEvent::DoubleClick {
-                button: TrayMouseButton::Left,
-                ..
-            })
-            | AppEvent::Tray(TrayIconEvent::Click {
+            AppEvent::Tray(TrayIconEvent::Click {
                 button: TrayMouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
-            }) => self.start_capture(CaptureKind::Region),
-            AppEvent::Tray(TrayIconEvent::Click {
-                button: TrayMouseButton::Right,
-                ..
-            })
-            | AppEvent::Tray(TrayIconEvent::DoubleClick {
-                button: TrayMouseButton::Right,
-                ..
-            }) => refresh_launch_at_startup_item(),
+            }) => match self.config.tray_left_click {
+                TrayLeftClick::Region => self.start_capture(CaptureKind::Region),
+                TrayLeftClick::FullScreen => self.start_capture(CaptureKind::Fullscreen),
+                TrayLeftClick::Menu => {}
+            },
             AppEvent::Tray(_) => {}
             AppEvent::CaptureFinished { kind, result } => {
                 self.handle_capture_finished(event_loop, kind, result);
@@ -856,14 +983,16 @@ impl ApplicationHandler<AppEvent> for RustshotApp {
                     .as_ref()
                     .is_some_and(|session| session.id == session_id)
                 {
-                    responder.finish(
-                        self.apply_settings(config)
-                            .map_err(|error| format!("{error:#}")),
-                    );
+                    let result = self
+                        .apply_settings(config)
+                        .map_err(|error| format!("{error:#}"));
+                    if result.is_ok() {
+                        self.sync_tray();
+                    }
+                    responder.finish(result);
                 }
             }
             AppEvent::SettingsClosed { session_id, result } => {
-                refresh_launch_at_startup_item();
                 if self
                     .settings_window
                     .as_ref()
@@ -876,6 +1005,7 @@ impl ApplicationHandler<AppEvent> for RustshotApp {
                 }
             }
         }
+        self.mirror_menu_state();
     }
 
     fn window_event(
@@ -890,6 +1020,7 @@ impl ApplicationHandler<AppEvent> for RustshotApp {
             .filter(|overlay| overlay.window_id() == window_id)
             .map_or(OverlayOutcome::None, |overlay| overlay.handle_event(event));
         self.finish_overlay(outcome);
+        self.mirror_menu_state();
     }
 }
 
@@ -977,43 +1108,82 @@ impl RegisteredHotkeys {
     }
 }
 
-fn build_tray_icon() -> Result<TrayIcon> {
+fn build_tray_icon(config: &Config) -> Result<TrayIcon> {
     let menu = Menu::new();
-    let region = MenuItem::with_id(MENU_CAPTURE_REGION, "Capture &region", true, None);
-    let fullscreen = MenuItem::with_id(MENU_CAPTURE_FULLSCREEN, "Capture &full screen", true, None);
+    let region = MenuItem::with_id(
+        MENU_CAPTURE_REGION,
+        menu_label("Capture &region", &config.region_shortcut),
+        true,
+        None,
+    );
+    let fullscreen = MenuItem::with_id(
+        MENU_CAPTURE_FULLSCREEN,
+        menu_label("Capture &full screen", &config.fullscreen_shortcut),
+        true,
+        None,
+    );
     let screenshots =
-        MenuItem::with_id(MENU_OPEN_SCREENSHOTS, "Open screenshot &folder", true, None);
+        MenuItem::with_id(MENU_OPEN_SCREENSHOTS, "&Open screenshot folder", true, None);
     let settings = MenuItem::with_id(MENU_OPEN_SETTINGS, "&Settings...", true, None);
-    let launch_at_startup = CheckMenuItem::with_id(
+    let auto_copy = CheckMenuItem::with_id(
+        MENU_AUTO_COPY,
+        "Auto-&copy selected region",
+        true,
+        config.region_auto_copy,
+        None,
+    );
+    let auto_save = CheckMenuItem::with_id(
+        MENU_AUTO_SAVE,
+        "&Auto-save selected region",
+        true,
+        config.region_autosave,
+        None,
+    );
+    let startup = CheckMenuItem::with_id(
         MENU_LAUNCH_AT_STARTUP,
         "&Launch at Windows startup",
         true,
         launch_at_startup_enabled(),
         None,
     );
-    LAUNCH_AT_STARTUP_ITEM.with(|item| *item.borrow_mut() = Some(launch_at_startup.clone()));
     let diagnostics = MenuItem::with_id(MENU_DIAGNOSTICS, "Create &diagnostic report", true, None);
-    let capture_separator = PredefinedMenuItem::separator();
-    let quit_separator = PredefinedMenuItem::separator();
-    let quit = MenuItem::with_id(MENU_QUIT, "&Quit Rustshot", true, None);
+    let quit = MenuItem::with_id(MENU_QUIT, "&Quit RustShot", true, None);
     menu.append_items(&[
         &region,
         &fullscreen,
-        &capture_separator,
+        &PredefinedMenuItem::separator(),
         &screenshots,
         &settings,
-        &launch_at_startup,
+        &PredefinedMenuItem::separator(),
+        &auto_copy,
+        &auto_save,
+        &startup,
+        &PredefinedMenuItem::separator(),
         &diagnostics,
-        &quit_separator,
+        &PredefinedMenuItem::separator(),
         &quit,
     ])?;
+    TRAY_MENU.with(|items| {
+        *items.borrow_mut() = Some(TrayMenuItems {
+            region,
+            fullscreen,
+            settings,
+            auto_copy,
+            auto_save,
+            startup,
+            quit,
+        });
+    });
 
     TrayIconBuilder::new()
-        .with_tooltip("Rustshot — click to capture a region")
+        .with_tooltip(tray_tooltip(config))
         .with_menu(Box::new(menu))
+        // The library opens the menu on left click by default, which would show
+        // it on top of the capture. Only the "Show the menu" action wants that.
+        .with_menu_on_left_click(config.tray_left_click == TrayLeftClick::Menu)
         .with_icon(rustshot_icon()?)
         .build()
-        .context("Windows rejected the Rustshot tray icon")
+        .context("Windows rejected the RustShot tray icon")
 }
 
 fn rustshot_icon() -> Result<Icon> {
@@ -1341,6 +1511,29 @@ mod tests {
 
         assert!(description.contains("persistence failed"));
         assert!(description.contains("rollback failed"));
+    }
+
+    #[test]
+    fn tray_tooltip_names_the_click_action_and_both_shortcuts() {
+        use rustshot::config::TrayLeftClick;
+        let mut config = Config::default();
+        let tooltip = super::tray_tooltip(&config);
+        assert!(tooltip.contains("Click: capture a region"), "{tooltip}");
+        assert!(tooltip.contains("Region: Ctrl+Shift+F10"), "{tooltip}");
+        assert!(tooltip.contains("Full screen: Ctrl+Shift+F11"), "{tooltip}");
+        config.tray_left_click = TrayLeftClick::Menu;
+        assert!(super::tray_tooltip(&config).contains("Click: open the menu"));
+        // Windows truncates tray tooltips at 127 UTF-16 units.
+        assert!(super::tray_tooltip(&config).encode_utf16().count() < 128);
+    }
+
+    #[test]
+    fn tray_menu_labels_show_the_shortcut_after_a_tab() {
+        let config = Config::default();
+        assert_eq!(
+            super::menu_label("Capture &region", &config.region_shortcut),
+            "Capture &region\tCtrl+Shift+F10"
+        );
     }
 
     #[test]
