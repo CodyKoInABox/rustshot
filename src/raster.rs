@@ -2,7 +2,10 @@
 //!
 //! Presentation pixels are softbuffer words in `0x00RRGGBB` form, while
 //! captured frames are tightly packed RGBA8. Every kernel works one row at a
-//! time on whole 32-bit pixels so the compiler can vectorize the inner loop.
+//! time on whole 32-bit pixels so the compiler can vectorize the inner loop. The two hottest
+//! row kernels also have an AVX2 build, picked at run time.
+
+#![allow(unsafe_code)]
 
 /// Reciprocal used to divide a channel product (at most 255 * 100) by 100.
 ///
@@ -91,14 +94,46 @@ const fn scale_channel(value: u32, multiplier: u32) -> u32 {
 }
 
 #[inline(always)]
-fn convert_row(destination: &mut [u32], source: &[u8]) {
+fn convert_row_plain(destination: &mut [u32], source: &[u8]) {
     for (pixel, rgba) in destination.iter_mut().zip(source.as_chunks::<4>().0) {
         *pixel = rgba_word_to_xrgb(u32::from_le_bytes(*rgba));
     }
 }
 
-#[inline(always)]
+/// The same loop compiled with AVX2, which has the 32-bit multiply and the byte shuffle
+/// the plain x86-64 baseline lacks, so the row kernels vectorize properly.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn convert_row_avx2(destination: &mut [u32], source: &[u8]) {
+    convert_row_plain(destination, source);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn dim_row_avx2(destination: &mut [u32], source: &[u8], multiplier: u32) {
+    dim_row_plain(destination, source, multiplier);
+}
+
+fn convert_row(destination: &mut [u32], source: &[u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU supports AVX2, which was just checked.
+        return unsafe { convert_row_avx2(destination, source) };
+    }
+    convert_row_plain(destination, source);
+}
+
 fn dim_row(destination: &mut [u32], source: &[u8], multiplier: u32) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU supports AVX2, which was just checked.
+        return unsafe { dim_row_avx2(destination, source, multiplier) };
+    }
+    dim_row_plain(destination, source, multiplier);
+}
+
+#[inline(always)]
+fn dim_row_plain(destination: &mut [u32], source: &[u8], multiplier: u32) {
     for (pixel, rgba) in destination.iter_mut().zip(source.as_chunks::<4>().0) {
         let word = u32::from_le_bytes(*rgba);
         let red = scale_channel(word & 0xff, multiplier);
@@ -268,6 +303,30 @@ pub fn blit_rgba(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whatever kernel the CPU dispatches to must give the plain loop's exact output, on
+    /// every row length (the vector loop has a scalar tail).
+    #[test]
+    fn dispatched_row_kernels_match_the_plain_loops() {
+        let rgba: Vec<u8> = (0..4 * 300_usize).map(|i| (i * 37 % 256) as u8).collect();
+        for length in [0_usize, 1, 7, 8, 9, 31, 64, 129, 300] {
+            let source = &rgba[..length * 4];
+            for multiplier in [
+                brightness_multiplier(0),
+                brightness_multiplier(42),
+                brightness_multiplier(100),
+            ] {
+                let (mut fast, mut plain) = (vec![0_u32; length], vec![0_u32; length]);
+                dim_row(&mut fast, source, multiplier);
+                dim_row_plain(&mut plain, source, multiplier);
+                assert_eq!(fast, plain, "dim, {length} px");
+            }
+            let (mut fast, mut plain) = (vec![0_u32; length], vec![0_u32; length]);
+            convert_row(&mut fast, source);
+            convert_row_plain(&mut plain, source);
+            assert_eq!(fast, plain, "convert, {length} px");
+        }
+    }
 
     /// The previous per-byte overlay dimming, kept as the reference output.
     fn reference_dim(buffer: &mut [u32], rgba: &[u8], brightness: u8) {
