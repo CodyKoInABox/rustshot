@@ -303,6 +303,7 @@ pub fn text_in(language: Language, id: Msg) -> &'static str {
 
 /// The text of a message in the current language.
 #[must_use]
+#[inline(never)]
 pub fn text(id: Msg) -> &'static str {
     text_in(language(), id)
 }
@@ -316,6 +317,7 @@ pub fn format_in(language: Language, id: Msg, arguments: &[&str]) -> String {
 
 /// Fills the numbered placeholders of a message in the current language.
 #[must_use]
+#[inline(never)]
 pub fn format(id: Msg, arguments: &[&str]) -> String {
     format_in(language(), id, arguments)
 }
@@ -323,26 +325,23 @@ pub fn format(id: Msg, arguments: &[&str]) -> String {
 #[inline(never)]
 fn fill(template: &str, arguments: &[&str]) -> String {
     let mut out = String::with_capacity(template.len() + 32);
-    let mut rest = template;
-    while let Some(start) = rest.find('{') {
-        let (before, after) = rest.split_at(start);
-        out.push_str(before);
-        let placeholder = after
-            .strip_prefix('{')
-            .and_then(|tail| tail.split_once('}'))
-            .and_then(|(number, tail)| Some((number.parse::<usize>().ok()?, tail)));
-        match placeholder {
-            Some((number, tail)) => {
-                out.push_str(arguments.get(number).copied().unwrap_or(""));
-                rest = tail;
-            }
-            None => {
-                out.push('{');
-                rest = &after[1..];
+    let bytes = template.as_bytes();
+    let mut copied = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        // Placeholders are "{" followed by one digit and "}"; anything else is literal text.
+        if bytes[index] == b'{' && index + 2 < bytes.len() && bytes[index + 2] == b'}' {
+            if let Some(digit) = char::from(bytes[index + 1]).to_digit(10) {
+                out.push_str(&template[copied..index]);
+                out.push_str(arguments.get(digit as usize).copied().unwrap_or(""));
+                index += 3;
+                copied = index;
+                continue;
             }
         }
+        index += 1;
     }
-    out.push_str(rest);
+    out.push_str(&template[copied..]);
     out
 }
 
