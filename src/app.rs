@@ -3,7 +3,7 @@
 use std::{
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
     thread,
 };
 
@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use global_hotkey::{hotkey::HotKey, GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use rustshot::{
-    config::{config_path, Config, ConfigError, MonitorScope, TrayLeftClick},
+    config::{config_path, Config, ConfigError, MonitorScope, ThemeMode, TrayLeftClick},
     encode::{encode_and_save_atomic, encode_and_save_replace_atomic, EncodeOptions, OutputFormat},
     frame::{Frame, PhysicalRect},
     menu_icons::MenuIcon,
@@ -25,6 +25,7 @@ use rustshot::{
         clipboard::{copy_to_clipboard, CopyOptions},
         clock::LocalTime,
         print::{print_frame, PrintOutcome},
+        theme,
         windows_list::snap_window_rects,
     },
     snap::SnapTargets,
@@ -67,6 +68,8 @@ const MENU_AUTO_SAVE: &str = "auto-save";
 static MENU_BUSY: AtomicBool = AtomicBool::new(false);
 static MENU_SETTINGS_OPEN: AtomicBool = AtomicBool::new(false);
 static MENU_HAS_REGION: AtomicBool = AtomicBool::new(false);
+/// The configured theme as 0 = follow Windows, 1 = light, 2 = dark.
+static MENU_THEME: AtomicU8 = AtomicU8::new(0);
 static MENU_AUTO_COPY_ON: AtomicBool = AtomicBool::new(false);
 static MENU_AUTO_SAVE_ON: AtomicBool = AtomicBool::new(false);
 static MENU_ON_LEFT_CLICK: AtomicBool = AtomicBool::new(false);
@@ -108,6 +111,12 @@ fn refresh_tray_menu() {
     let busy = MENU_BUSY.load(Ordering::Relaxed);
     let settings_open = MENU_SETTINGS_OPEN.load(Ordering::Relaxed);
     let startup = launch_at_startup_enabled();
+    // Cheap unless the theme or the Windows app mode changed since the last menu.
+    theme::update_menu_theme(match MENU_THEME.load(Ordering::Relaxed) {
+        1 => ThemeMode::Light,
+        2 => ThemeMode::Dark,
+        _ => ThemeMode::System,
+    });
     TRAY_MENU.with(|menu| {
         if let Some(items) = menu.borrow().as_ref() {
             items.startup.set_checked(startup);
@@ -476,6 +485,14 @@ impl RustshotApp {
         MENU_BUSY.store(self.busy || self.overlay.is_some(), Ordering::Relaxed);
         MENU_SETTINGS_OPEN.store(self.settings_window.is_some(), Ordering::Relaxed);
         MENU_HAS_REGION.store(self.last_region.is_some(), Ordering::Relaxed);
+        MENU_THEME.store(
+            match self.config.theme {
+                ThemeMode::System => 0,
+                ThemeMode::Light => 1,
+                ThemeMode::Dark => 2,
+            },
+            Ordering::Relaxed,
+        );
         MENU_AUTO_COPY_ON.store(self.config.region_auto_copy, Ordering::Relaxed);
         MENU_AUTO_SAVE_ON.store(self.config.region_autosave, Ordering::Relaxed);
         MENU_ON_LEFT_CLICK.store(

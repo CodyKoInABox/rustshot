@@ -8,6 +8,18 @@ internal Rust library crate.
 
 ### Added
 
+- **Dark mode** for Settings and the tray menu. They follow the Windows app theme
+  (Settings > Personalization > Colors) and switch live when it changes. A new **Color theme**
+  setting (`theme` = `"system"`, `"light"` or `"dark"` in `config.toml`, omitted while it is the default
+  "follow Windows") can force either. It dark-themes the title bar, background, text, fields,
+  buttons and scroll bar, and the tray menu where Windows allows it (1809 or newer). Older builds,
+  and high-contrast themes, keep the standard system look. It adds no crate and does no work
+  until Settings opens or the tray menu is shown. The system message boxes (errors, confirmations)
+  and Notepad (for diagnostics) stay light; Windows does not theme them.
+- **Settings accessibility**: focus rectangles and the underlined Alt letters are always shown,
+  fields are tied to their labels (checked by tests), screen readers are told when a shortcut
+  field or the shortcut hint changes, and the Reset, Clear, Browse, Restore defaults buttons and
+  shortcut fields have hover text.
 - **The region can be resized while editing.** The Select tool (and the Crop tool) now show
   resize handles on the capture region; drag a corner or edge to grow or shrink it, with a live
   size readout. Region changes go through undo and redo in order with your annotations.
