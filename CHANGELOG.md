@@ -71,6 +71,9 @@ internal Rust library crate.
 - Including the mouse pointer in a capture (on by default) no longer copies the whole screen
   through a GDI bitmap twice; only the pixels under the pointer are touched, which takes the
   pointer step from tens of milliseconds to well under one at 4K.
+- Screen capture uses GDI directly instead of the `xcap` crate. Each capture no longer queries
+  the display driver's mode several times, and the pixels are converted in one pass instead of
+  two.
 
 ### Fixed
 
