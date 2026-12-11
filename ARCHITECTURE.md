@@ -104,6 +104,16 @@ Window snapping adds no per-move work beyond a linear scan of at most a few doze
 window list is built once on the capture worker, so pointer moves never call into Windows. Only
 the previous and the new highlight area are repainted, through the same incremental path as a drag.
 
+By default the region selector covers only the monitor under the cursor, so the frozen screenshot and
+the overlay window stay as small as possible. With `region_all_displays` the capture thread uses the
+virtual-desktop capture instead: the overlay window is placed at the desktop's physical origin
+(possibly negative) with the desktop's size, selections are cropped in absolute desktop
+coordinates, and the exported frame keeps that origin. Windows can rescale or move a window that
+spans monitors with different DPI, so the overlay answers `ScaleFactorChanged` with the screenshot's
+size and puts the window back on the captured area if it was moved or resized (at most four
+corrections, so a window the system keeps adjusting cannot loop). Toolbar and handle sizes follow
+the window's own scale factor, so on mixed-DPI setups they use the scale of one monitor.
+
 Repeat last region keeps one `PhysicalRect` in memory (not in `config.toml`, so it can never point at monitors
 from an earlier session). The shortcut or tray item captures just that rectangle on the worker
 thread, checks it still lies inside the virtual desktop, and sends the frame through the same
