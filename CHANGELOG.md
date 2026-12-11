@@ -8,6 +8,9 @@ internal Rust library crate.
 
 ### Added
 
+- **The region can be resized while editing.** The Select tool (and the Crop tool) now show
+  resize handles on the capture region; drag a corner or edge to grow or shrink it, with a live
+  size readout. Region changes go through undo and redo in order with your annotations.
 - **Color and width popups.** Clicking the editor's color button opens a palette of 12 preset
   swatches (the current one is ringed), a bar showing the current color, and a "..." button for
   the custom color dialog; clicking the width button opens a list of the four stroke widths (or

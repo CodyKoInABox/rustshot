@@ -449,6 +449,7 @@ impl Overlay {
             committed_preview: None,
             ui_scale: self.window.scale_factor(),
             popup: None,
+            region_changes: Vec::new(),
         })
     }
 
@@ -478,12 +479,12 @@ impl Overlay {
             let edit = if character_is(key, "z") {
                 // Ctrl+Shift+Z is the usual redo chord next to Ctrl+Y.
                 if self.modifiers.shift_key() {
-                    self.editor.as_mut().map(Editor::redo)
+                    self.editor.as_mut().map(|editor| editor.redo(&self.source))
                 } else {
-                    self.editor.as_mut().map(Editor::undo)
+                    self.editor.as_mut().map(|editor| editor.undo(&self.source))
                 }
             } else if character_is(key, "y") {
-                self.editor.as_mut().map(Editor::redo)
+                self.editor.as_mut().map(|editor| editor.redo(&self.source))
             } else if character_is(key, "c") {
                 return self.export(ExportKind::Copy);
             } else if character_is(key, "s") {
@@ -516,10 +517,18 @@ impl Overlay {
         if let Some(tool) = tool {
             self.editor.as_mut().expect("editor checked above").tool = tool;
         } else if character_is(key, "u") {
-            let edit = self.editor.as_mut().expect("editor checked above").undo();
+            let edit = self
+                .editor
+                .as_mut()
+                .expect("editor checked above")
+                .undo(&self.source);
             return self.finish_document_edit(edit);
         } else if character_is(key, "y") {
-            let edit = self.editor.as_mut().expect("editor checked above").redo();
+            let edit = self
+                .editor
+                .as_mut()
+                .expect("editor checked above")
+                .redo(&self.source);
             return self.finish_document_edit(edit);
         } else if character_is(key, "x") {
             let edit = self.editor.as_mut().expect("editor checked above").clear();
@@ -623,6 +632,11 @@ impl Overlay {
         };
         if editor.tool == Tool::Crop {
             return Ok(editor.begin_crop(self.cursor));
+        }
+        if editor.tool == Tool::Select {
+            if let Some(handle) = editor.region_handle_at(self.cursor) {
+                return Ok(editor.begin_region_drag(self.cursor, handle));
+            }
         }
         if !editor.selection.contains(self.cursor) {
             return Ok(false);
@@ -821,11 +835,11 @@ impl Overlay {
             ToolbarButton::Crop => editor.tool = Tool::Crop,
             ToolbarButton::Eyedropper => editor.tool = Tool::Eyedropper,
             ToolbarButton::Undo => {
-                let edit = editor.undo();
+                let edit = editor.undo(&self.source);
                 return self.finish_document_edit(edit);
             }
             ToolbarButton::Redo => {
-                let edit = editor.redo();
+                let edit = editor.redo(&self.source);
                 return self.finish_document_edit(edit);
             }
             ToolbarButton::Color => editor.toggle_popup(PopupKind::Color),
@@ -956,7 +970,7 @@ impl Overlay {
                 draw_text_draft(&mut buffer, width, height, editor.selection, draft);
             }
             draw_border(&mut buffer, width, height, selection, 0x00ffffff);
-            if editor.tool == Tool::Crop {
+            if matches!(editor.tool, Tool::Crop | Tool::Select) {
                 draw_resize_handles(
                     &mut buffer,
                     width,
@@ -986,6 +1000,15 @@ impl Overlay {
                     editor.selection,
                     selected_bounds,
                     editor.handle_radius(),
+                );
+            }
+            if editor.crop_gesture.is_some() {
+                draw_dimensions(
+                    &mut buffer,
+                    width,
+                    height,
+                    selection,
+                    self.window.scale_factor(),
                 );
             }
             let layout = editor.toolbar_layout(width, height, self.window.scale_factor());
@@ -1072,6 +1095,15 @@ struct Editor {
     ui_scale: f64,
     /// The color or width popup currently open above the toolbar, if any.
     popup: Option<PopupKind>,
+    /// Capture-region changes, indexed by the marker ids in the document's history.
+    region_changes: Vec<RegionChange>,
+}
+
+/// One undoable change of the capture region.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RegionChange {
+    from: PixelRect,
+    to: PixelRect,
 }
 
 impl Editor {
@@ -1385,7 +1417,12 @@ impl Editor {
                     selection_resize_handle(self.selection, point, self.hit_radius())
                         .or_else(|| self.selection.contains(point).then_some(ResizeHandle::Move))
                 }),
-            Tool::Select => self.object_handle_at(point),
+            Tool::Select => self
+                .crop_gesture
+                .as_ref()
+                .map(|gesture| gesture.handle)
+                .or_else(|| self.object_handle_at(point))
+                .or_else(|| self.region_handle_at(point)),
             _ => None,
         }
     }
@@ -1499,6 +1536,21 @@ impl Editor {
         else {
             return false;
         };
+        self.begin_region_drag(point, handle)
+    }
+
+    /// The capture region's own handle under the pointer for the Select tool.
+    ///
+    /// The selected object's handles win, so an object pushed against the edge
+    /// stays resizable; everywhere else the region's eight handles take over.
+    fn region_handle_at(&self, point: PixelPoint) -> Option<ResizeHandle> {
+        if self.object_handle_at(point).is_some() {
+            return None;
+        }
+        selection_resize_handle(self.selection, point, self.hit_radius())
+    }
+
+    fn begin_region_drag(&mut self, point: PixelPoint, handle: ResizeHandle) -> bool {
         self.crop_gesture = Some(CropGesture {
             original: self.selection,
             preview: self.selection,
@@ -1528,42 +1580,64 @@ impl Editor {
         let Some(gesture) = self.crop_gesture.take() else {
             return Ok(false);
         };
-        if gesture.preview == self.selection {
+        self.commit_region(gesture.preview, source)
+    }
+
+    /// Moves or resizes the capture region and records it in the undo history.
+    fn commit_region(&mut self, region: PixelRect, source: &Frame) -> Result<bool> {
+        if region == self.selection {
             return Ok(false);
         }
-        let origin = source.origin();
-        let rect = PhysicalRect::new(
-            PhysicalPoint::new(
-                origin.x().saturating_add(gesture.preview.x),
-                origin.y().saturating_add(gesture.preview.y),
-            ),
-            gesture.preview.width,
-            gesture.preview.height,
-        )?;
-        let frame = source.crop(rect)?;
-        let dx = (self.selection.x - gesture.preview.x) as f32;
-        let dy = (self.selection.y - gesture.preview.y) as f32;
-        self.document.rebase(dx, dy);
-        self.selection = gesture.preview;
-        self.frame = frame;
-        self.refresh_committed_preview()?;
+        let from = self.selection;
+        self.apply_region(region, source)?;
+        self.document.push_marker(self.region_changes.len());
+        self.region_changes.push(RegionChange { from, to: region });
         Ok(true)
     }
 
-    fn undo(&mut self) -> Result<bool> {
+    /// Re-crops the editor frame to the new region and keeps the annotations
+    /// fixed on the screenshot by shifting their local coordinates.
+    fn apply_region(&mut self, region: PixelRect, source: &Frame) -> Result<()> {
+        let origin = source.origin();
+        let rect = PhysicalRect::new(
+            PhysicalPoint::new(
+                origin.x().saturating_add(region.x),
+                origin.y().saturating_add(region.y),
+            ),
+            region.width,
+            region.height,
+        )?;
+        let frame = source.crop(rect)?;
+        let dx = (self.selection.x - region.x) as f32;
+        let dy = (self.selection.y - region.y) as f32;
+        self.document.rebase(dx, dy);
+        self.selection = region;
+        self.frame = frame;
+        self.refresh_committed_preview()
+    }
+
+    fn undo(&mut self, source: &Frame) -> Result<bool> {
+        let region = self.document.peek_undo_marker();
         let changed = self.document.undo();
         if changed {
             self.selected = None;
-            self.refresh_committed_preview()?;
+            match region.and_then(|id| self.region_changes.get(id)).copied() {
+                Some(change) => self.apply_region(change.from, source)?,
+                None => self.refresh_committed_preview()?,
+            }
         }
         Ok(changed)
     }
 
-    fn redo(&mut self) -> Result<bool> {
+    fn redo(&mut self, source: &Frame) -> Result<bool> {
+        let region = self.document.peek_redo_marker();
         let changed = self.document.redo();
         if changed {
             self.selected = None;
-            self.refresh_committed_preview()?;
+            match region.and_then(|id| self.region_changes.get(id)).copied() {
+                Some(change) => self.apply_region(change.to, source)?,
+                None => self.refresh_committed_preview()?,
+            }
         }
         Ok(changed)
     }
@@ -4244,6 +4318,7 @@ mod tests {
             committed_preview: None,
             ui_scale: 1.0,
             popup: None,
+            region_changes: Vec::new(),
         }
     }
 
@@ -4663,6 +4738,159 @@ mod tests {
         assert!(HINTS_DEFAULT.ends_with("Esc Cancel") && HINTS_SELECTED.ends_with("Esc Deselect"));
     }
 
+    fn region_test_editor(source: &Frame) -> Editor {
+        let mut editor = test_editor();
+        editor.selection = PixelRect {
+            x: 2,
+            y: 2,
+            width: 8,
+            height: 8,
+        };
+        editor.frame = source
+            .crop(PhysicalRect::new(PhysicalPoint::new(2, 2), 8, 8).expect("valid crop rectangle"))
+            .expect("crop");
+        editor.tool = Tool::Select;
+        editor
+    }
+
+    #[test]
+    fn region_resize_goes_through_undo_and_redo() {
+        let source = noisy_frame(16, 16);
+        let mut editor = region_test_editor(&source);
+        editor.document.add(
+            Annotation::rectangle(
+                Point::new(1.0, 1.0),
+                Point::new(4.0, 4.0),
+                StrokeStyle::default(),
+            )
+            .expect("rectangle"),
+        );
+        let original_bounds = editor.document.annotation(0).expect("annotation").bounds();
+        let original_selection = editor.selection;
+
+        let resized = PixelRect {
+            x: 4,
+            y: 5,
+            width: 10,
+            height: 9,
+        };
+        assert!(editor.commit_region(resized, &source).expect("resize"));
+        assert_eq!(editor.selection, resized);
+        assert_eq!((editor.frame.width(), editor.frame.height()), (10, 9));
+        let shifted = editor.document.annotation(0).expect("annotation").bounds();
+        assert_eq!(shifted.left(), original_bounds.left() - 2.0);
+        assert_eq!(shifted.top(), original_bounds.top() - 3.0);
+
+        assert!(editor.undo(&source).expect("undo the region"));
+        assert_eq!(editor.selection, original_selection);
+        assert_eq!(
+            editor.document.annotation(0).expect("annotation").bounds(),
+            original_bounds
+        );
+        assert_eq!((editor.frame.width(), editor.frame.height()), (8, 8));
+
+        assert!(editor.redo(&source).expect("redo the region"));
+        assert_eq!(editor.selection, resized);
+        assert_eq!(
+            editor.document.annotation(0).expect("annotation").bounds(),
+            shifted
+        );
+    }
+
+    #[test]
+    fn region_changes_interleave_with_annotation_edits_in_undo_order() {
+        let source = noisy_frame(16, 16);
+        let mut editor = region_test_editor(&source);
+        let region = PixelRect {
+            x: 0,
+            y: 0,
+            width: 12,
+            height: 12,
+        };
+        assert!(editor.commit_region(region, &source).expect("resize"));
+        editor.document.add(
+            Annotation::line(
+                Point::new(1.0, 1.0),
+                Point::new(5.0, 5.0),
+                StrokeStyle::default(),
+            )
+            .expect("line"),
+        );
+        assert!(editor.undo(&source).expect("first undo removes the line"));
+        assert!(editor.document.is_empty());
+        assert_eq!(editor.selection, region, "the region is still resized");
+        assert!(editor
+            .undo(&source)
+            .expect("second undo restores the region"));
+        assert_eq!(editor.selection.width, 8);
+        assert!(!editor.undo(&source).expect("nothing left"));
+        assert!(editor.redo(&source).expect("redo the region first"));
+        assert_eq!(editor.selection, region);
+        assert!(editor.redo(&source).expect("then the line"));
+        assert_eq!(editor.document.len(), 1);
+    }
+
+    #[test]
+    fn a_new_edit_after_undoing_a_region_drops_the_redo() {
+        let source = noisy_frame(16, 16);
+        let mut editor = region_test_editor(&source);
+        let region = PixelRect {
+            x: 0,
+            y: 0,
+            width: 12,
+            height: 12,
+        };
+        assert!(editor.commit_region(region, &source).expect("resize"));
+        assert!(editor.undo(&source).expect("undo"));
+        editor.document.add(
+            Annotation::line(
+                Point::new(1.0, 1.0),
+                Point::new(5.0, 5.0),
+                StrokeStyle::default(),
+            )
+            .expect("line"),
+        );
+        assert!(!editor.redo(&source).expect("redo is gone"));
+        assert_eq!(editor.selection.width, 8);
+    }
+
+    #[test]
+    fn select_tool_grabs_region_handles_unless_an_object_handle_is_there() {
+        let mut editor = region_test_editor(&noisy_frame(16, 16));
+        editor.selection.width = 60;
+        editor.selection.height = 60;
+        let corner = PixelPoint { x: 2, y: 2 };
+        assert_eq!(
+            editor.region_handle_at(corner),
+            Some(ResizeHandle::NorthWest)
+        );
+        assert_eq!(
+            editor.hover_handle(corner),
+            Some(ResizeHandle::NorthWest),
+            "the pointer shows a resize cursor over a region corner"
+        );
+        let inside = PixelPoint { x: 20, y: 20 };
+        assert_eq!(
+            editor.hover_handle(inside),
+            None,
+            "the interior is not a handle"
+        );
+        // A selected object whose handle sits on the same spot keeps priority.
+        editor.document.add(
+            Annotation::rectangle(
+                Point::new(0.0, 0.0),
+                Point::new(5.0, 5.0),
+                StrokeStyle::default(),
+            )
+            .expect("rectangle"),
+        );
+        editor.selected = Some(0);
+        assert!(editor.object_handle_at(corner).is_some());
+        assert_eq!(editor.region_handle_at(corner), None);
+        assert!(editor.begin_region_drag(PixelPoint { x: 10, y: 10 }, ResizeHandle::SouthEast));
+        assert!(editor.crop_gesture.is_some());
+    }
+
     #[test]
     fn fill_rect_ignores_rectangles_entirely_off_screen() {
         let mut buffer = vec![0_u32; 8 * 8];
@@ -4832,9 +5060,9 @@ mod tests {
             .expect("document flattens");
         assert_eq!(editor.committed_frame(), &committed);
 
-        assert!(editor.undo().expect("undo succeeds"));
+        assert!(editor.undo(&noisy_frame(8, 8)).expect("undo succeeds"));
         assert_eq!(editor.committed_frame(), &original);
-        assert!(editor.redo().expect("redo succeeds"));
+        assert!(editor.redo(&noisy_frame(8, 8)).expect("redo succeeds"));
         assert_eq!(editor.committed_frame(), &committed);
         assert!(editor.clear().expect("clear succeeds"));
         assert_eq!(editor.committed_frame(), &original);
@@ -5037,7 +5265,7 @@ mod tests {
             (moved.left() - origin.left(), moved.top() - origin.top()),
             (3.0, -1.0)
         );
-        assert!(editor.undo().expect("undo"));
+        assert!(editor.undo(&noisy_frame(8, 8)).expect("undo"));
         let restored = editor.document.annotation(0).expect("annotation").bounds();
         assert_eq!(restored, origin);
     }
