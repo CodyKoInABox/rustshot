@@ -4,6 +4,18 @@ All notable user-visible changes to RustShot are recorded here. RustShot follows
 versioning for the desktop application and its persisted configuration, not for the unpublished
 internal Rust library crate.
 
+## [Unreleased]
+
+### Added
+
+- Optional **Launch at Windows startup**. Turn it on in Settings or with the checkable
+  "Launch at Windows startup" tray menu item. It is off by default and uses the per-user
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry, so it needs no administrator
+  rights and works with the portable executable. The entry starts RustShot silently in the tray
+  with `--autostart`. If the executable is moved, the stored path is updated the next time
+  RustShot starts. Disabling RustShot in Task Manager's Startup apps or in Windows Settings is
+  respected and shown as off.
+
 ## [1.0.1] - 2026-11-06
 
 ### Fixed

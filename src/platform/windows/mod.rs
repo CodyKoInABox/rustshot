@@ -1,5 +1,6 @@
 //! Windows capture, clipboard, DPI, and printing implementations.
 
+pub mod autostart;
 pub mod capture;
 pub mod clipboard;
 pub mod clock;
