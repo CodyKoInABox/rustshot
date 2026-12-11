@@ -111,7 +111,7 @@ After selecting a region, annotations remain editable until export.
 | `Y` / `Ctrl+Y` / `Ctrl+Shift+Z` | Redo |
 | `X` | Clear annotations |
 | `S`, `C`, `O` (or `Ctrl+S`, `Ctrl+C`, `Ctrl+P`) | Save As, copy, print |
-| Arrow keys | Nudge the selected object by 1 px (10 px with `Shift`); with the crop tool, move the captured region |
+| Arrow keys | Nudge the selected object by 1 px (10 px with `Shift`); with the crop tool, or with Select and nothing selected, move the captured region |
 | `Enter` | Copy |
 | `Escape` | Step back: close a popup or discard the text being typed, then cancel a drag, then deselect the selected object, and only then cancel the capture |
 
