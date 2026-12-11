@@ -83,6 +83,7 @@ const IDC_CLIPBOARD_FILE: i32 = 1022;
 const IDC_SNAP_TO_WINDOWS: i32 = 1023;
 const IDC_REPEAT_SHORTCUT: i32 = 1024;
 const IDC_REPEAT_CLEAR: i32 = 1025;
+const IDC_REGION_ALL_DISPLAYS: i32 = 1026;
 const BN_CLICKED_CODE: u32 = 0;
 const FOCUS_NOTIFICATIONS: [u32; 3] = [3, 6, 0x100];
 const WARNING_COLOR: COLORREF = COLORREF(0x0020_20b0);
@@ -158,7 +159,7 @@ const VK_OEM_6: u32 = 0xdd;
 const VK_OEM_7: u32 = 0xde;
 const VK_PLAY: u32 = 0xfa;
 
-const INTERACTIVE_CONTROLS: [i32; 21] = [
+const INTERACTIVE_CONTROLS: [i32; 22] = [
     IDC_FULLSCREEN_SHORTCUT,
     IDC_FULLSCREEN_RESET,
     IDC_REGION_SHORTCUT,
@@ -176,6 +177,7 @@ const INTERACTIVE_CONTROLS: [i32; 21] = [
     IDC_REGION_AUTOSAVE,
     IDC_CLIPBOARD_FILE,
     IDC_SNAP_TO_WINDOWS,
+    IDC_REGION_ALL_DISPLAYS,
     IDC_LAUNCH_AT_STARTUP,
     IDC_TRAY_LEFT_CLICK,
     IDC_RESTORE_DEFAULTS,
@@ -1108,6 +1110,7 @@ fn apply_config_to_controls(hwnd: HWND, config: &Config) -> Result<()> {
         (IDC_REGION_AUTOSAVE, values.region_autosave),
         (IDC_CLIPBOARD_FILE, values.clipboard_include_file),
         (IDC_SNAP_TO_WINDOWS, values.snap_to_windows),
+        (IDC_REGION_ALL_DISPLAYS, values.region_all_displays),
     ] {
         unsafe {
             CheckDlgButton(
@@ -1141,6 +1144,8 @@ fn read_settings_values(hwnd: HWND, current: &Config) -> Result<SettingsValues> 
     let clipboard_include_file =
         unsafe { IsDlgButtonChecked(hwnd, IDC_CLIPBOARD_FILE) } == BST_CHECKED.0;
     let snap_to_windows = unsafe { IsDlgButtonChecked(hwnd, IDC_SNAP_TO_WINDOWS) } == BST_CHECKED.0;
+    let region_all_displays =
+        unsafe { IsDlgButtonChecked(hwnd, IDC_REGION_ALL_DISPLAYS) } == BST_CHECKED.0;
 
     Ok(SettingsValues {
         fullscreen_shortcut,
@@ -1157,6 +1162,7 @@ fn read_settings_values(hwnd: HWND, current: &Config) -> Result<SettingsValues> 
         region_autosave,
         clipboard_include_file,
         snap_to_windows,
+        region_all_displays,
         last_editor_tool: current.last_editor_tool,
         editor_color: current.editor_color,
         editor_stroke_width: current.editor_stroke_width,
@@ -1181,6 +1187,7 @@ struct SettingsValues {
     region_autosave: bool,
     clipboard_include_file: bool,
     snap_to_windows: bool,
+    region_all_displays: bool,
     last_editor_tool: rustshot::config::EditorTool,
     editor_color: rustshot::config::RgbColor,
     editor_stroke_width: u8,
@@ -1216,6 +1223,7 @@ impl SettingsValues {
             region_autosave: config.region_autosave,
             clipboard_include_file: config.clipboard_include_file,
             snap_to_windows: config.snap_to_windows,
+            region_all_displays: config.region_all_displays,
             last_editor_tool: config.last_editor_tool,
             editor_color: config.editor_color,
             editor_stroke_width: config.editor_stroke_width,
@@ -1313,6 +1321,7 @@ impl SettingsValues {
             region_autosave: self.region_autosave,
             clipboard_include_file: self.clipboard_include_file,
             snap_to_windows: self.snap_to_windows,
+            region_all_displays: self.region_all_displays,
             last_editor_tool: self.last_editor_tool,
             editor_color: self.editor_color,
             editor_stroke_width: self.editor_stroke_width,
@@ -1387,6 +1396,7 @@ struct ControlSnapshot {
     region_autosave: u32,
     clipboard_include_file: u32,
     snap_to_windows: u32,
+    region_all_displays: u32,
     launch_at_startup: u32,
 }
 
@@ -1429,6 +1439,7 @@ fn read_snapshot(hwnd: HWND) -> Result<ControlSnapshot> {
         region_autosave: unsafe { IsDlgButtonChecked(hwnd, IDC_REGION_AUTOSAVE) },
         clipboard_include_file: unsafe { IsDlgButtonChecked(hwnd, IDC_CLIPBOARD_FILE) },
         snap_to_windows: unsafe { IsDlgButtonChecked(hwnd, IDC_SNAP_TO_WINDOWS) },
+        region_all_displays: unsafe { IsDlgButtonChecked(hwnd, IDC_REGION_ALL_DISPLAYS) },
         launch_at_startup: unsafe { IsDlgButtonChecked(hwnd, IDC_LAUNCH_AT_STARTUP) },
     })
 }
@@ -1798,6 +1809,11 @@ fn settings_spec() -> Spec {
                         "Snap to &windows: click a highlighted window to select it",
                     )]),
                     Row(vec![fill(
+                        IDC_REGION_ALL_DISPLAYS,
+                        Kind::Check,
+                        "Region selector co&vers all displays (selection can span monitors; uses more memory)",
+                    )]),
+                    Row(vec![fill(
                         IDC_CLIPBOARD_FILE,
                         Kind::Check,
                         "Also copy as a file, for pastin&g into Explorer",
@@ -2067,6 +2083,7 @@ mod tests {
             region_autosave: true,
             clipboard_include_file: true,
             snap_to_windows: false,
+            region_all_displays: true,
             last_editor_tool: rustshot::config::EditorTool::Pixelate,
             editor_color: rustshot::config::RgbColor::new(12, 34, 56),
             editor_stroke_width: 3,

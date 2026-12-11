@@ -277,6 +277,21 @@ mod tests {
     }
 
     #[test]
+    fn crop_across_the_zero_origin_takes_pixels_from_both_monitors() {
+        // A virtual desktop whose left monitor has negative coordinates: x = -2..2.
+        let rgba: Vec<u8> = (1..=4u8).flat_map(|value| [value, 0, 0, 255]).collect();
+        let frame = Frame::new(PhysicalPoint::new(-2, 0), 4, 1, rgba).unwrap();
+        let span = PhysicalRect::new(PhysicalPoint::new(-1, 0), 2, 1).unwrap();
+
+        let cropped = frame.crop(span).unwrap();
+
+        assert_eq!(cropped.origin(), PhysicalPoint::new(-1, 0));
+        assert_eq!(cropped.rgba(), &[2, 0, 0, 255, 3, 0, 0, 255]);
+        let past_the_right_edge = PhysicalRect::new(PhysicalPoint::new(1, 0), 2, 1).unwrap();
+        assert!(frame.crop(past_the_right_edge).is_err());
+    }
+
+    #[test]
     fn rejects_empty_and_mismatched_frames() {
         assert_eq!(
             Frame::new(PhysicalPoint::default(), 0, 1, Vec::new()),
