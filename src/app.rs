@@ -14,6 +14,7 @@ use rustshot::{
     encode::{encode_and_save_atomic, encode_and_save_replace_atomic, EncodeOptions, OutputFormat},
     frame::Frame,
     platform::windows::{
+        autostart,
         capture::{
             capture_monitor_at_with_cursor, capture_virtual_desktop_with_cursor,
             current_cursor_position,
@@ -24,7 +25,7 @@ use rustshot::{
     },
 };
 use tray_icon::{
-    menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
+    menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem},
     Icon, MouseButton as TrayMouseButton, MouseButtonState, TrayIcon, TrayIconBuilder,
     TrayIconEvent,
 };
@@ -47,6 +48,48 @@ const MENU_OPEN_SCREENSHOTS: &str = "open-screenshots";
 const MENU_OPEN_SETTINGS: &str = "open-settings";
 const MENU_DIAGNOSTICS: &str = "diagnostics";
 const MENU_QUIT: &str = "quit";
+const MENU_LAUNCH_AT_STARTUP: &str = "launch-at-startup";
+
+thread_local! {
+    /// Tray check item for "Launch at Windows startup". The registry is the
+    /// source of truth; the check mark is refreshed from it.
+    static LAUNCH_AT_STARTUP_ITEM: std::cell::RefCell<Option<CheckMenuItem>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Reads the effective startup state, logging and treating errors as off.
+fn launch_at_startup_enabled() -> bool {
+    match autostart::is_enabled_now() {
+        Ok(enabled) => enabled,
+        Err(error) => {
+            diagnostics::record_error(
+                "Could not read the launch-at-startup setting",
+                &format!("{error:#}"),
+            );
+            false
+        }
+    }
+}
+
+fn refresh_launch_at_startup_item() {
+    let enabled = launch_at_startup_enabled();
+    LAUNCH_AT_STARTUP_ITEM.with(|item| {
+        if let Some(item) = item.borrow().as_ref() {
+            item.set_checked(enabled);
+        }
+    });
+}
+
+fn toggle_launch_at_startup() {
+    let enabled = launch_at_startup_enabled();
+    if let Err(error) = autostart::set_enabled_for_current_executable(!enabled) {
+        show_error(
+            "Could not change launch at Windows startup",
+            &format!("{error:#}"),
+        );
+    }
+    refresh_launch_at_startup_item();
+}
 
 #[derive(Clone, Copy)]
 enum CaptureKind {
@@ -544,6 +587,7 @@ impl RustshotApp {
                 }
             }
             MENU_OPEN_SETTINGS => self.open_settings_window(),
+            MENU_LAUNCH_AT_STARTUP => toggle_launch_at_startup(),
             MENU_DIAGNOSTICS => match diagnostics::write_report(&self.config) {
                 Ok(report) => {
                     let directory = report.parent().unwrap_or_else(|| Path::new("."));
@@ -762,6 +806,14 @@ impl ApplicationHandler<AppEvent> for RustshotApp {
                 button_state: MouseButtonState::Up,
                 ..
             }) => self.start_capture(CaptureKind::Region),
+            AppEvent::Tray(TrayIconEvent::Click {
+                button: TrayMouseButton::Right,
+                ..
+            })
+            | AppEvent::Tray(TrayIconEvent::DoubleClick {
+                button: TrayMouseButton::Right,
+                ..
+            }) => refresh_launch_at_startup_item(),
             AppEvent::Tray(_) => {}
             AppEvent::CaptureFinished { kind, result } => {
                 self.handle_capture_finished(event_loop, kind, result);
@@ -811,6 +863,7 @@ impl ApplicationHandler<AppEvent> for RustshotApp {
                 }
             }
             AppEvent::SettingsClosed { session_id, result } => {
+                refresh_launch_at_startup_item();
                 if self
                     .settings_window
                     .as_ref()
@@ -931,6 +984,14 @@ fn build_tray_icon() -> Result<TrayIcon> {
     let screenshots =
         MenuItem::with_id(MENU_OPEN_SCREENSHOTS, "Open screenshot &folder", true, None);
     let settings = MenuItem::with_id(MENU_OPEN_SETTINGS, "&Settings...", true, None);
+    let launch_at_startup = CheckMenuItem::with_id(
+        MENU_LAUNCH_AT_STARTUP,
+        "&Launch at Windows startup",
+        true,
+        launch_at_startup_enabled(),
+        None,
+    );
+    LAUNCH_AT_STARTUP_ITEM.with(|item| *item.borrow_mut() = Some(launch_at_startup.clone()));
     let diagnostics = MenuItem::with_id(MENU_DIAGNOSTICS, "Create &diagnostic report", true, None);
     let capture_separator = PredefinedMenuItem::separator();
     let quit_separator = PredefinedMenuItem::separator();
@@ -941,6 +1002,7 @@ fn build_tray_icon() -> Result<TrayIcon> {
         &capture_separator,
         &screenshots,
         &settings,
+        &launch_at_startup,
         &diagnostics,
         &quit_separator,
         &quit,

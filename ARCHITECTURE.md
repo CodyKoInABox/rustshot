@@ -39,6 +39,8 @@ captured pixels and clipboard contents are never logged.
 - `platform/windows/capture`: monitor and virtual-desktop capture.
 - `platform/windows/clipboard`: a lossless Windows DIB clipboard transfer.
 - `platform/windows/print`: native printer selection and aspect-fit raster printing.
+- `platform/windows/autostart`: optional per-user `Run` startup entry, `StartupApproved` handling,
+  and stored-path refresh for portable installs. The registry is its source of truth.
 - `overlay`: region selection, handles, annotation gestures, toolbar, and object manipulation.
 - `settings`: native Windows settings dialog, control validation, and folder-picker bridge.
 - `app`: tray lifecycle, workers, automatic region actions, preference persistence, and exports.

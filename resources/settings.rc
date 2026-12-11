@@ -34,8 +34,9 @@
 #define IDC_PNG_HELP             1014
 #define IDC_REGION_AUTO_COPY     1015
 #define IDC_REGION_AUTOSAVE      1016
+#define IDC_LAUNCH_AT_STARTUP    1017
 
-IDD_SETTINGS DIALOGEX 0, 0, 430, 335
+IDD_SETTINGS DIALOGEX 0, 0, 430, 355
 STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 EXSTYLE WS_EX_APPWINDOW
 CAPTION "Rustshot Settings"
@@ -60,16 +61,17 @@ BEGIN
     COMBOBOX        IDC_PNG_COMPRESSION, 126, 155, 104, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
     LTEXT           "PNG is lossless; compression changes encoding speed and file size.", IDC_PNG_HELP, 126, 181, 282, 10
 
-    GROUPBOX        "Capture", -1, 8, 209, 414, 88
+    GROUPBOX        "Capture", -1, 8, 209, 414, 106
     LTEXT           "Full-screen sc&ope:", -1, 18, 228, 102, 10
     COMBOBOX        IDC_MONITOR_SCOPE, 126, 225, 143, 70, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
     CONTROL         "Include mouse c&ursor", IDC_INCLUDE_CURSOR, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 285, 226, 123, 12
     CONTROL         "Automatically &copy selected region", IDC_REGION_AUTO_COPY, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 18, 252, 190, 12
     CONTROL         "Automatically &save selected region", IDC_REGION_AUTOSAVE, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 218, 252, 190, 12
     LTEXT           "Either automatic action finishes immediately after selection and skips the editor.", -1, 18, 277, 390, 10
+    CONTROL         "&Launch Rustshot when Windows starts", IDC_LAUNCH_AT_STARTUP, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 18, 293, 250, 12
 
-    PUSHBUTTON      "Restore &defaults", IDC_RESTORE_DEFAULTS, 8, 309, 82, 18, WS_TABSTOP
-    LTEXT           "", IDC_SETTINGS_STATUS, 99, 313, 188, 10
-    DEFPUSHBUTTON   "&Save", IDOK, 297, 309, 58, 18, WS_TABSTOP
-    PUSHBUTTON      "&Cancel", IDCANCEL, 364, 309, 58, 18, WS_TABSTOP
+    PUSHBUTTON      "Restore &defaults", IDC_RESTORE_DEFAULTS, 8, 329, 82, 18, WS_TABSTOP
+    LTEXT           "", IDC_SETTINGS_STATUS, 99, 333, 188, 10
+    DEFPUSHBUTTON   "&Save", IDOK, 297, 329, 58, 18, WS_TABSTOP
+    PUSHBUTTON      "&Cancel", IDCANCEL, 364, 329, 58, 18, WS_TABSTOP
 END
