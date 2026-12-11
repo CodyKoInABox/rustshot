@@ -63,6 +63,8 @@ or pasted image must match what was on screen: same size in pixels, nothing shif
 | One monitor at 100% and one at 150% or 200% scaling (**Settings > System > Display**) | Each monitor captures at its native pixel size and the region lines up with the selection on both. |
 | A secondary monitor to the left of or above the primary (negative coordinates) | The overlay opens on that monitor and the saved region is the part you selected. |
 | Monitor scope set to **Virtual desktop** with monitors of different sizes | One image of the whole desktop; unused gaps are black, not transparent. |
+| Region selector with several overlapping windows open | Hovering highlights the topmost window under the pointer (not a minimized one or one on another virtual desktop); a click captures exactly that window; a drag still makes a free region. |
+| Set **Repeat last region** in Settings, capture a region, then press the shortcut (or use the tray item) | The same screen area is captured with no overlay and handled like a region capture. Before any region exists, a balloon says there is nothing to repeat. After unplugging a monitor the region was on, an error says it is no longer on screen. |
 | A semi-transparent window, a tooltip and an open context menu on screen | They appear in the capture. If any is missing, note which app and Windows build. |
 | **HDR** turned on for the monitor (**Settings > System > Display > HDR**) | Ordinary windows look correct. HDR video or HDR-rendering apps can look washed out or too bright, which is a known GDI limit (see the website FAQ). |
 | A protected video (Netflix or Prime Video in Edge) or a window excluded from capture | The area is black or missing, and RustShot does not crash or hang. |

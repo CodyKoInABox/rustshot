@@ -46,6 +46,11 @@ captured pixels and clipboard contents are never logged.
   (Adler-32 combined), so the output is a standard PNG. Fast mode and the clipboard PNG still use
   the png crate's fdeflate path.
 - `platform/windows/capture`: monitor and virtual-desktop capture.
+- `snap`: platform-independent window snapping. It clips a z-ordered window list to the captured
+  frame, answers "topmost window under this point", and tracks the hover/click/drag state.
+- `platform/windows/windows_list`: enumerates visible top-level windows once, right after a region
+  capture, using `EnumWindows` (topmost first) and the DWM extended frame bounds. It skips
+  minimized, cloaked, click-through, fully transparent, desktop and RustShot's own windows.
 - `dib`: platform-independent packed `CF_DIB` serialization (bottom-up, 32-bit `BI_RGB`, opaque).
 - `platform/windows/clipboard`: lossless clipboard export from a hidden message-only owner window
   on its own thread. One session publishes `CF_DIB` and the registered `PNG` format as real data
@@ -98,6 +103,15 @@ quality loss from repeatedly resampling an already-cropped bitmap.
 RustShot keeps no screen-sized buffer while idle. A region session owns the captured monitor, its
 selected crop, a small vector of objects, and the reusable presentation surface. The editor caches
 the committed flattened crop and refreshes it only when history changes.
+
+Window snapping adds no per-move work beyond a linear scan of at most a few dozen rectangles: the
+window list is built once on the capture worker, so pointer moves never call into Windows. Only
+the previous and the new highlight area are repainted, through the same incremental path as a drag.
+
+Repeat last region keeps one `PhysicalRect` in memory (not in `config.toml`, so it can never point at monitors
+from an earlier session). The shortcut or tray item captures just that rectangle on the worker
+thread, checks it still lies inside the virtual desktop, and sends the frame through the same
+copy/autosave path as a region selection. No overlay or screen-sized buffer is involved.
 
 Object dragging temporarily replaces that cache with one base frame that excludes the manipulated
 object plus one small vector preview. It does not retain a third region-sized frame. Pointer moves

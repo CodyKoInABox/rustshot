@@ -48,7 +48,8 @@ See the [changelog](CHANGELOG.md) for details.
 ## Highlights
 
 - Full-screen capture for the monitor under the pointer or the complete virtual desktop.
-- Resizable region selection with move and edge controls.
+- Resizable region selection with move and edge controls. Hover a window to highlight it and click
+  to capture exactly that window, or drag for a free region.
 - Pen, highlighter, line, arrow, rectangle, ellipse, text, and callout tools.
 - Secure redaction, pixelation, crop, object editing, and undo/redo.
 - Lossless clipboard export (PNG plus a classic bitmap, so it pastes into any app), PNG/JPEG saving,
@@ -66,6 +67,11 @@ RustShot starts in the system tray. The default shortcuts are:
 | --- | --- |
 | `Ctrl+Shift+F10` | Select and edit a region |
 | `Ctrl+Shift+F11` | Capture and save the current monitor |
+
+An optional third shortcut, **Repeat last region**, captures the area you selected last time again
+with no overlay, using the same copy and save settings as a region capture. It is off until you set
+one in **Settings > Keyboard shortcuts**; the tray menu item of the same name works either way.
+RustShot remembers the region in memory only, so it starts empty after a restart.
 
 The first time RustShot starts it shows a one-time tray notification with your shortcuts. The tray
 tooltip shows your current shortcuts. Left-clicking the tray icon starts a region capture
@@ -93,14 +99,15 @@ After selecting a region, annotations remain editable until export.
 | `D` | Eraser tool; click an object to delete it |
 | `Delete` | Delete the selected object |
 | `G` | Crop the captured region |
-| `I`, `K` | Eyedropper, custom color picker |
+| `I` | Eyedropper |
+| `K` / `Shift+K` | Cycle the preset colors / open the custom color dialog |
 | `U` / `Ctrl+Z` | Undo |
 | `Y` / `Ctrl+Y` / `Ctrl+Shift+Z` | Redo |
 | `X` | Clear annotations |
 | `S`, `C`, `O` (or `Ctrl+S`, `Ctrl+C`, `Ctrl+P`) | Save As, copy, print |
 | Arrow keys | Nudge the selected object by 1 px (10 px with `Shift`); with the crop tool, move the captured region |
 | `Enter` | Copy |
-| `Escape` | Cancel the active edit or capture |
+| `Escape` | Step back: close a popup or discard the text being typed, then cancel a drag, then deselect the selected object, and only then cancel the capture |
 
 Secure redaction is flattened into opaque black pixels in the exported image. Pixelation is also
 applied directly to exported pixels rather than stored as a removable overlay.
@@ -112,11 +119,12 @@ application configuration directory. Screenshots are never included in logs.
 
 Supported settings include:
 
-- independent full-screen and region shortcuts;
+- independent full-screen and region shortcuts, plus an optional repeat-last-region shortcut;
 - current-monitor or virtual-desktop capture;
 - optional cursor inclusion;
 - PNG compression and JPEG quality;
 - automatic region copy and save;
+- window snapping in the region selector (on by default);
 - optionally copying screenshots as a file too (a checkbox in Settings, `clipboard_include_file` in
   `config.toml`, off by default);
 - launch at Windows startup (off by default);

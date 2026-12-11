@@ -249,6 +249,25 @@
                 inserting the image.
               </p>
             </li>
+            <li class="news-card" data-reveal>
+              <span class="news-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-3-6.2"/><path d="M20 4v5h-5"/></svg></span>
+              <h3>Repeat last region</h3>
+              <p>
+                An optional shortcut (and a tray menu item) captures the area you selected last
+                time again, with no overlay. It uses your usual copy and save settings. Set it in
+                Settings under Keyboard shortcuts; it is off until you do.
+              </p>
+            </li>
+            <li class="news-card" data-reveal>
+              <span class="news-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 4h16v16H4z"/><path d="M9 4v16M4 9h16"/></svg></span>
+              <h3>Snap to windows</h3>
+              <p>
+                Before you drag, the window under the pointer is highlighted. Click once to
+                capture exactly that window, or drag as usual for a free region. The window list
+                is read once when the overlay opens, so moving the mouse stays as light as before.
+                You can turn it off in Settings.
+              </p>
+            </li>
             <li class="news-card" data-reveal data-delay="1">
               <span class="news-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg></span>
               <h3>More reliable settings</h3>
@@ -406,7 +425,7 @@
           <ul class="feature-grid" aria-label="Feature overview">
             <li data-reveal>
               <h3>Region and full-screen capture</h3>
-              <p>Resizable region selection with move and edge controls, the monitor under the pointer, or the whole virtual desktop. The cursor is optional.</p>
+              <p>Resizable region selection with move and edge controls, window snapping, the monitor under the pointer, or the whole virtual desktop. The cursor is optional.</p>
             </li>
             <li data-reveal data-delay="1">
               <h3>Annotation tools</h3>
@@ -503,6 +522,7 @@
                 <tbody>
                   <tr><th scope="row"><kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>F10</kbd></th><td>Select and edit a region</td></tr>
                   <tr><th scope="row"><kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>F11</kbd></th><td>Capture and save the current monitor</td></tr>
+                  <tr><th scope="row">Your choice</th><td>Repeat the last region (optional, off by default)</td></tr>
                 </tbody>
               </table>
             </div>
@@ -518,14 +538,15 @@
                   <tr><th scope="row"><kbd>D</kbd></th><td>Eraser; click an object to delete it</td></tr>
                   <tr><th scope="row"><kbd>Delete</kbd></th><td>Delete the selected object</td></tr>
                   <tr><th scope="row"><kbd>G</kbd></th><td>Crop the captured region</td></tr>
-                  <tr><th scope="row"><kbd>I</kbd> <kbd>K</kbd></th><td>Eyedropper, custom color picker</td></tr>
+                  <tr><th scope="row"><kbd>I</kbd></th><td>Eyedropper</td></tr>
+                  <tr><th scope="row"><kbd>K</kbd> / <kbd>Shift</kbd> + <kbd>K</kbd></th><td>Cycle the preset colors / open the custom color dialog</td></tr>
                   <tr><th scope="row"><kbd>U</kbd> / <kbd>Ctrl</kbd> + <kbd>Z</kbd></th><td>Undo</td></tr>
                   <tr><th scope="row"><kbd>Y</kbd> / <kbd>Ctrl</kbd> + <kbd>Y</kbd> / <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Z</kbd></th><td>Redo</td></tr>
                   <tr><th scope="row"><kbd>X</kbd></th><td>Clear annotations</td></tr>
                   <tr><th scope="row"><kbd>S</kbd> <kbd>C</kbd> <kbd>O</kbd> / <kbd>Ctrl</kbd> + <kbd>S</kbd> <kbd>C</kbd> <kbd>P</kbd></th><td>Save As, copy, print</td></tr>
                   <tr><th scope="row"><kbd>←</kbd> <kbd>↑</kbd> <kbd>→</kbd> <kbd>↓</kbd></th><td>Nudge the selected object by 1 px (10 px with <kbd>Shift</kbd>); with crop, move the captured region</td></tr>
                   <tr><th scope="row"><kbd>Enter</kbd></th><td>Copy</td></tr>
-                  <tr><th scope="row"><kbd>Esc</kbd></th><td>Cancel the active edit or capture</td></tr>
+                  <tr><th scope="row"><kbd>Esc</kbd></th><td>Step back: close a popup or discard typed text, cancel a drag, deselect the object, then cancel the capture</td></tr>
                 </tbody>
               </table>
             </div>

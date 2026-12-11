@@ -11,6 +11,7 @@ use rustshot::{
     config::{EditorTool, RgbColor},
     frame::{Frame, PhysicalPoint, PhysicalRect},
     raster,
+    snap::{SnapState, SnapTargets},
 };
 use softbuffer::{Context, Surface};
 use windows::Win32::{
@@ -37,17 +38,23 @@ const TOOLBAR_BUTTONS: usize = 21;
 const TOOLBAR_COLUMNS: usize = 11;
 const DEFAULT_BUTTON_SIZE: i32 = 38;
 const MIN_BUTTON_SIZE: i32 = 24;
+/// Narrower buttons skip the corner shortcut letter instead of crowding the icon.
+const MIN_LETTER_BUTTON_SIZE: i32 = 32;
 /// Overlay background brightness outside the selection, in percent.
 const DIM_BRIGHTNESS: u8 = 42;
-const DIMENSION_LABEL_WIDTH: i32 = 82;
-const DIMENSION_LABEL_HEIGHT: i32 = 20;
 
-const PALETTE: [Color; 6] = [
+const PALETTE: [Color; 12] = [
     Color::rgba(255, 64, 64, 255),
+    Color::rgba(255, 140, 0, 255),
     Color::rgba(255, 196, 0, 255),
     Color::rgba(40, 205, 90, 255),
+    Color::rgba(0, 200, 200, 255),
     Color::rgba(45, 135, 255, 255),
+    Color::rgba(150, 90, 255, 255),
+    Color::rgba(255, 105, 180, 255),
     Color::WHITE,
+    Color::rgba(160, 160, 160, 255),
+    Color::rgba(70, 70, 70, 255),
     Color::BLACK,
 ];
 const STROKE_WIDTHS: [f32; 4] = [2.0, 4.0, 7.0, 11.0];
@@ -98,10 +105,13 @@ pub struct Overlay {
     preferences: EditorPreferences,
     finish_after_selection: bool,
     hovered_button: Option<ToolbarButton>,
+    hovered_item: Option<PopupItem>,
     buffer_state: BufferState,
     /// Set when only a selection-phase pointer move requested the redraw, so
     /// presenting just the changed area is enough.
     damage_only: bool,
+    /// Window snapping: the windows captured when the overlay opened plus hover/click state.
+    snap: SnapState,
 }
 
 impl Overlay {
@@ -110,6 +120,7 @@ impl Overlay {
         source: Frame,
         preferences: EditorPreferences,
         finish_after_selection: bool,
+        snap: SnapTargets,
     ) -> Result<Self> {
         let origin = source.origin();
         let attributes = Window::default_attributes()
@@ -153,8 +164,10 @@ impl Overlay {
             preferences,
             finish_after_selection,
             hovered_button: None,
+            hovered_item: None,
             buffer_state: BufferState::Unknown,
             damage_only: false,
+            snap: SnapState::new(snap),
         })
     }
 
@@ -194,6 +207,10 @@ impl Overlay {
         match event {
             WindowEvent::CloseRequested => OverlayOutcome::Cancel,
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                let scale = self.window.scale_factor();
+                if let Some(editor) = &mut self.editor {
+                    editor.ui_scale = scale;
+                }
                 self.buffer_state = BufferState::Unknown;
                 self.window.request_redraw();
                 OverlayOutcome::None
@@ -215,17 +232,26 @@ impl Overlay {
                 };
                 let previous_hover = self.hovered_button;
                 self.hovered_button = self.toolbar_button_at(self.cursor);
+                let previous_item = self.hovered_item;
+                self.hovered_item = self.popup_item_at(self.cursor);
                 self.update_pointer_cursor();
                 let interaction_changed = if self.editor.is_some() {
                     self.update_gesture()
-                } else if self.selection_anchor.is_some() {
-                    let changed = self.selection_cursor != Some(self.cursor);
+                } else if let Some(anchor) = self.selection_anchor {
+                    let mut changed = self.selection_cursor != Some(self.cursor);
                     self.selection_cursor = Some(self.cursor);
+                    // Moving past the click slop turns a window click into a free drag.
+                    changed |= self
+                        .snap
+                        .pointer_moved((self.cursor.x, self.cursor.y), Some((anchor.x, anchor.y)));
                     changed
                 } else {
-                    false
+                    self.snap
+                        .pointer_moved((self.cursor.x, self.cursor.y), None)
                 };
-                let changed = interaction_changed || previous_hover != self.hovered_button;
+                let changed = interaction_changed
+                    || previous_hover != self.hovered_button
+                    || previous_item != self.hovered_item;
                 if changed {
                     self.damage_only = self.editor.is_none();
                     self.window.request_redraw();
@@ -267,6 +293,18 @@ impl Overlay {
 
         match state {
             ElementState::Pressed => {
+                if self.popup_open() {
+                    if let Some(item) = self.popup_item_at(self.cursor) {
+                        return self.pick_popup_item(item);
+                    }
+                    if self.toolbar_button_at(self.cursor).is_none() {
+                        // A click beside the popup closes it; one on its padding is ignored.
+                        if !self.popup_contains(self.cursor) {
+                            self.close_popup();
+                        }
+                        return OverlayOutcome::None;
+                    }
+                }
                 if let Some(button) = self.toolbar_button_at(self.cursor) {
                     return self.activate_toolbar(button);
                 }
@@ -306,6 +344,7 @@ impl Overlay {
             ElementState::Pressed => {
                 self.selection_anchor = Some(self.cursor);
                 self.selection_cursor = Some(self.cursor);
+                self.snap.pressed();
                 self.window.request_redraw();
                 OverlayOutcome::None
             }
@@ -313,7 +352,17 @@ impl Overlay {
                 let Some(anchor) = self.selection_anchor.take() else {
                     return OverlayOutcome::None;
                 };
-                let Some(selection) = PixelRect::between(anchor, self.cursor) else {
+                // A click (no real drag) on a highlighted window selects that window.
+                let selection = match self.snap.released() {
+                    Some(window) => Some(PixelRect {
+                        x: window.x,
+                        y: window.y,
+                        width: window.width,
+                        height: window.height,
+                    }),
+                    None => PixelRect::between(anchor, self.cursor),
+                };
+                let Some(selection) = selection else {
                     self.selection_cursor = None;
                     self.window.request_redraw();
                     return OverlayOutcome::None;
@@ -342,6 +391,21 @@ impl Overlay {
                 }
             }
         }
+    }
+
+    /// What the selection phase shows: the window about to be snapped to, or the free drag.
+    fn pending_selection(&self) -> Option<PixelRect> {
+        if let Some(window) = self.snap.highlighted(self.selection_anchor.is_some()) {
+            return Some(PixelRect {
+                x: window.x,
+                y: window.y,
+                width: window.width,
+                height: window.height,
+            });
+        }
+        self.selection_anchor
+            .zip(self.selection_cursor)
+            .and_then(|(anchor, cursor)| PixelRect::between(anchor, cursor))
     }
 
     fn crop_source(&self, selection: PixelRect) -> Result<Frame> {
@@ -383,10 +447,15 @@ impl Overlay {
             selected: None,
             manipulation_base: None,
             committed_preview: None,
+            ui_scale: self.window.scale_factor(),
+            popup: None,
         })
     }
 
     fn handle_key(&mut self, key: &Key, text: Option<&str>) -> OverlayOutcome {
+        if matches!(key, Key::Named(NamedKey::Escape)) {
+            return self.handle_escape();
+        }
         if self
             .editor
             .as_ref()
@@ -394,22 +463,15 @@ impl Overlay {
         {
             return self.handle_text_key(key, text);
         }
-        if matches!(key, Key::Named(NamedKey::Escape)) {
-            if let Some(editor) = &mut self.editor {
-                match editor.cancel_active_interaction() {
-                    Ok(true) => {
-                        self.window.request_redraw();
-                        return OverlayOutcome::None;
-                    }
-                    Ok(false) => {}
-                    Err(error) => return OverlayOutcome::Error(error.to_string()),
-                }
-            }
-            return OverlayOutcome::Cancel;
-        }
 
         if self.editor.is_none() {
             return OverlayOutcome::None;
+        }
+        if !matches!(
+            key,
+            Key::Named(NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::Super)
+        ) {
+            self.close_popup();
         }
 
         if self.modifiers.control_key() {
@@ -469,10 +531,18 @@ impl Overlay {
         } else if character_is(key, "o") {
             return self.export(ExportKind::Print);
         } else if character_is(key, "k") {
-            return match self.choose_custom_color() {
-                Ok(_) => OverlayOutcome::None,
-                Err(error) => OverlayOutcome::Error(error.to_string()),
-            };
+            if self.modifiers.shift_key() {
+                return match self.choose_custom_color() {
+                    Ok(_) => OverlayOutcome::None,
+                    Err(error) => OverlayOutcome::Error(error.to_string()),
+                };
+            }
+            let edit = self
+                .editor
+                .as_mut()
+                .expect("editor checked above")
+                .cycle_color();
+            return self.finish_document_edit(edit);
         } else if matches!(key, Key::Named(NamedKey::Delete)) {
             let edit = self
                 .editor
@@ -490,13 +560,25 @@ impl Overlay {
         OverlayOutcome::None
     }
 
+    /// Esc backs out one level at a time: popup or text draft, then an active
+    /// drag, then the selected object, and only then the whole capture.
+    fn handle_escape(&mut self) -> OverlayOutcome {
+        let Some(editor) = &mut self.editor else {
+            return OverlayOutcome::Cancel;
+        };
+        match editor.escape() {
+            Ok(EscapeStep::Quit) => OverlayOutcome::Cancel,
+            Ok(_) => {
+                self.hovered_item = None;
+                self.window.request_redraw();
+                OverlayOutcome::None
+            }
+            Err(error) => OverlayOutcome::Error(error.to_string()),
+        }
+    }
+
     fn handle_text_key(&mut self, key: &Key, text: Option<&str>) -> OverlayOutcome {
         let editor = self.editor.as_mut().expect("text input requires an editor");
-        if matches!(key, Key::Named(NamedKey::Escape)) {
-            editor.text_draft = None;
-            self.window.request_redraw();
-            return OverlayOutcome::None;
-        }
         if matches!(key, Key::Named(NamedKey::Enter)) {
             if self.modifiers.shift_key() {
                 editor
@@ -633,6 +715,68 @@ impl Overlay {
         }
     }
 
+    fn popup_open(&self) -> bool {
+        self.editor
+            .as_ref()
+            .is_some_and(|editor| editor.popup.is_some())
+    }
+
+    fn popup_layout(&self) -> Option<PopupLayout> {
+        self.editor.as_ref()?.popup_layout(
+            self.source.width(),
+            self.source.height(),
+            self.window.scale_factor(),
+        )
+    }
+
+    fn popup_item_at(&self, point: PixelPoint) -> Option<PopupItem> {
+        self.popup_layout()?.item_at(point)
+    }
+
+    fn popup_contains(&self, point: PixelPoint) -> bool {
+        self.popup_layout()
+            .is_some_and(|layout| layout.contains(point))
+    }
+
+    fn close_popup(&mut self) {
+        if let Some(editor) = &mut self.editor {
+            if editor.popup.take().is_some() {
+                self.hovered_item = None;
+                self.window.request_redraw();
+            }
+        }
+    }
+
+    fn pick_popup_item(&mut self, item: PopupItem) -> OverlayOutcome {
+        self.close_popup();
+        let Some(editor) = &mut self.editor else {
+            return OverlayOutcome::None;
+        };
+        match item {
+            PopupItem::Swatch(index) => {
+                if let Some(color) = PALETTE.get(index) {
+                    editor.color = *color;
+                }
+            }
+            PopupItem::Width(index) => {
+                if index < STROKE_WIDTHS.len() {
+                    editor.width_index = index;
+                }
+            }
+            PopupItem::Custom => {
+                return match self.choose_custom_color() {
+                    Ok(_) => OverlayOutcome::None,
+                    Err(error) => OverlayOutcome::Error(error.to_string()),
+                };
+            }
+        }
+        let edit = match editor.selected {
+            Some(selected) => editor.restyle_selected(selected),
+            None => Ok(true),
+        };
+        self.finish_document_edit(edit)
+    }
+
     fn toolbar_button_at(&self, point: PixelPoint) -> Option<ToolbarButton> {
         let editor = self.editor.as_ref()?;
         editor
@@ -658,6 +802,9 @@ impl Overlay {
         let Some(editor) = &mut self.editor else {
             return OverlayOutcome::None;
         };
+        if !matches!(button, ToolbarButton::Color | ToolbarButton::Width) {
+            editor.popup = None;
+        }
         match button {
             ToolbarButton::Select => editor.tool = Tool::Select,
             ToolbarButton::Pen => editor.tool = Tool::Pen,
@@ -681,21 +828,8 @@ impl Overlay {
                 let edit = editor.redo();
                 return self.finish_document_edit(edit);
             }
-            ToolbarButton::Color => {
-                let index = PALETTE.iter().position(|color| *color == editor.color);
-                editor.color = PALETTE[index.map_or(0, |index| (index + 1) % PALETTE.len())];
-                if let Some(selected) = editor.selected {
-                    let edit = editor.restyle_selected(selected);
-                    return self.finish_document_edit(edit);
-                }
-            }
-            ToolbarButton::Width => {
-                editor.width_index = (editor.width_index + 1) % STROKE_WIDTHS.len();
-                if let Some(selected) = editor.selected {
-                    let edit = editor.restyle_selected(selected);
-                    return self.finish_document_edit(edit);
-                }
-            }
+            ToolbarButton::Color => editor.toggle_popup(PopupKind::Color),
+            ToolbarButton::Width => editor.toggle_popup(PopupKind::Width),
             ToolbarButton::Save | ToolbarButton::Copy | ToolbarButton::Print => {
                 unreachable!("export buttons were handled above")
             }
@@ -758,7 +892,7 @@ impl Overlay {
     }
 
     fn update_pointer_cursor(&self) {
-        let icon = if self.hovered_button.is_some() {
+        let icon = if self.hovered_button.is_some() || self.hovered_item.is_some() {
             CursorIcon::Pointer
         } else {
             self.editor
@@ -779,6 +913,7 @@ impl Overlay {
             )
             .map_err(|error| anyhow::anyhow!("could not resize the overlay surface: {error}"))?;
 
+        let pending = self.pending_selection();
         let mut buffer = self
             .surface
             .buffer_mut()
@@ -822,7 +957,13 @@ impl Overlay {
             }
             draw_border(&mut buffer, width, height, selection, 0x00ffffff);
             if editor.tool == Tool::Crop {
-                draw_resize_handles(&mut buffer, width, height, pixel_rect_bounds(selection));
+                draw_resize_handles(
+                    &mut buffer,
+                    width,
+                    height,
+                    pixel_rect_bounds(selection),
+                    editor.handle_radius(),
+                );
             }
             let selected_bounds = editor
                 .gesture
@@ -844,6 +985,7 @@ impl Overlay {
                     height,
                     editor.selection,
                     selected_bounds,
+                    editor.handle_radius(),
                 );
             }
             let layout = editor.toolbar_layout(width, height, self.window.scale_factor());
@@ -855,16 +997,39 @@ impl Overlay {
                 layout,
                 self.hovered_button,
             );
-            draw_shortcut_hints(&mut buffer, width, height);
-            if let Some(button) = self.hovered_button {
-                draw_tooltip(&mut buffer, width, height, layout, button, button.tooltip());
+            let scale = self.window.scale_factor();
+            draw_shortcut_hints(
+                &mut buffer,
+                width,
+                height,
+                scale,
+                layout.background(),
+                shortcut_hints(editor),
+            );
+            if let Some(popup) = editor.popup_layout(width, height, scale) {
+                draw_popup(&mut buffer, width, height, editor, popup, self.hovered_item);
+            }
+            let tooltip_button = self.hovered_button.filter(|_| editor.popup.is_none());
+            if let Some(button) = tooltip_button {
+                draw_tooltip(
+                    &mut buffer,
+                    width,
+                    height,
+                    layout,
+                    button,
+                    button.tooltip(),
+                    scale,
+                );
             }
         } else {
-            let selection = self
-                .selection_anchor
-                .zip(self.selection_cursor)
-                .and_then(|(anchor, cursor)| PixelRect::between(anchor, cursor));
-            let content = draw_selection_phase(&mut buffer, &self.source, selection, previous);
+            let selection = pending;
+            let content = draw_selection_phase(
+                &mut buffer,
+                &self.source,
+                selection,
+                previous,
+                self.window.scale_factor(),
+            );
             self.buffer_state = BufferState::Selection(content);
             if let (true, BufferState::Selection(before)) = (damage_only, previous) {
                 let damage: Vec<softbuffer::Rect> = match (before, content) {
@@ -903,9 +1068,66 @@ struct Editor {
     /// Exact flattening of committed commands. `None` means the document is
     /// empty and `frame` itself is the committed image.
     committed_preview: Option<Frame>,
+    /// Display scale factor (1.0 = 96 DPI) for handle sizes and hit areas.
+    ui_scale: f64,
+    /// The color or width popup currently open above the toolbar, if any.
+    popup: Option<PopupKind>,
 }
 
 impl Editor {
+    fn popup_layout(&self, width: u32, height: u32, scale: f64) -> Option<PopupLayout> {
+        let kind = self.popup?;
+        Some(PopupLayout::new(
+            kind,
+            self.selection,
+            self.toolbar_layout(width, height, scale),
+            width,
+            height,
+            scale,
+        ))
+    }
+
+    /// Performs the innermost thing Esc can undo; see [EscapeStep].
+    fn escape(&mut self) -> Result<EscapeStep> {
+        if self.text_draft.take().is_some() {
+            return Ok(EscapeStep::DiscardedDraft);
+        }
+        if self.popup.take().is_some() {
+            return Ok(EscapeStep::ClosedPopup);
+        }
+        if self.cancel_active_interaction()? {
+            return Ok(EscapeStep::CancelledInteraction);
+        }
+        if self.selected.take().is_some() {
+            return Ok(EscapeStep::Deselected);
+        }
+        Ok(EscapeStep::Quit)
+    }
+
+    fn toggle_popup(&mut self, kind: PopupKind) {
+        self.popup = (self.popup != Some(kind)).then_some(kind);
+    }
+
+    /// Selects the next preset color, restyling the selected object if any.
+    fn cycle_color(&mut self) -> Result<bool> {
+        let index = PALETTE.iter().position(|color| *color == self.color);
+        self.color = PALETTE[index.map_or(0, |index| (index + 1) % PALETTE.len())];
+        match self.selected {
+            Some(selected) => self.restyle_selected(selected),
+            None => Ok(true),
+        }
+    }
+
+    fn handle_radius(&self) -> i32 {
+        scaled_ui_size(HANDLE_RADIUS, self.ui_scale)
+    }
+
+    fn hit_radius(&self) -> f32 {
+        #[allow(clippy::cast_possible_truncation)]
+        let scale = sanitized_scale(self.ui_scale) as f32;
+        HANDLE_HIT_RADIUS * scale
+    }
+
     fn preferences(&self) -> EditorPreferences {
         EditorPreferences {
             tool: self.tool.preference(),
@@ -1082,15 +1304,16 @@ impl Editor {
     }
 
     fn begin_object_transform(&mut self, point: Point) -> Result<bool> {
+        let hit_radius = self.hit_radius();
         let handle = self.selected.and_then(|index| {
             self.document
                 .annotation(index)
-                .and_then(|annotation| ResizeHandle::at(annotation.bounds(), point))
+                .and_then(|annotation| ResizeHandle::at(annotation.bounds(), point, hit_radius))
                 .map(|handle| (index, handle))
         });
         let (index, operation) = if let Some((index, handle)) = handle {
             (index, ObjectOperation::Resize(handle))
-        } else if let Some(index) = self.document.hit_test(point, HANDLE_HIT_RADIUS) {
+        } else if let Some(index) = self.document.hit_test(point, hit_radius) {
             self.selected = Some(index);
             (index, ObjectOperation::Move)
         } else {
@@ -1159,7 +1382,7 @@ impl Editor {
                 .as_ref()
                 .map(|gesture| gesture.handle)
                 .or_else(|| {
-                    selection_resize_handle(self.selection, point)
+                    selection_resize_handle(self.selection, point, self.hit_radius())
                         .or_else(|| self.selection.contains(point).then_some(ResizeHandle::Move))
                 }),
             Tool::Select => self.object_handle_at(point),
@@ -1209,11 +1432,12 @@ impl Editor {
         ResizeHandle::at(
             annotation.bounds(),
             self.selection.to_annotation_point(point),
+            self.hit_radius(),
         )
     }
 
     fn erase_at(&mut self, point: Point) -> Result<bool> {
-        let Some(index) = self.document.hit_test(point, HANDLE_HIT_RADIUS) else {
+        let Some(index) = self.document.hit_test(point, self.hit_radius()) else {
             return Ok(false);
         };
         let changed = self.document.delete(index);
@@ -1270,7 +1494,7 @@ impl Editor {
     }
 
     fn begin_crop(&mut self, point: PixelPoint) -> bool {
-        let Some(handle) = selection_resize_handle(self.selection, point)
+        let Some(handle) = selection_resize_handle(self.selection, point, self.hit_radius())
             .or_else(|| self.selection.contains(point).then_some(ResizeHandle::Move))
         else {
             return false;
@@ -1563,7 +1787,7 @@ enum ResizeHandle {
 }
 
 impl ResizeHandle {
-    fn at(bounds: Bounds, point: Point) -> Option<Self> {
+    fn at(bounds: Bounds, point: Point, hit_radius: f32) -> Option<Self> {
         let centers = [
             (Self::NorthWest, Point::new(bounds.left(), bounds.top())),
             (Self::North, Point::new(bounds.center().x(), bounds.top())),
@@ -1578,8 +1802,7 @@ impl ResizeHandle {
             (Self::West, Point::new(bounds.left(), bounds.center().y())),
         ];
         centers.into_iter().find_map(|(handle, center)| {
-            ((center.x() - point.x()).hypot(center.y() - point.y()) <= HANDLE_HIT_RADIUS)
-                .then_some(handle)
+            ((center.x() - point.x()).hypot(center.y() - point.y()) <= hit_radius).then_some(handle)
         })
     }
 
@@ -1775,6 +1998,25 @@ impl ToolbarButton {
         }
     }
 
+    /// The single-key shortcut shown as a small letter in the button's corner.
+    fn shortcut_letter(self) -> Option<char> {
+        match self {
+            Self::Color => Some('K'),
+            Self::Save => Some('S'),
+            Self::Copy => Some('C'),
+            Self::Print => Some('O'),
+            _ => self
+                .tool()
+                .and_then(|tool| tool.shortcut().chars().next())
+                .map(|letter| letter.to_ascii_uppercase()),
+        }
+    }
+
+    /// Buttons that begin a new group get a thin divider on their left edge.
+    const fn starts_group(self) -> bool {
+        matches!(self, Self::Undo | Self::Color | Self::Save)
+    }
+
     const fn tooltip(self) -> &'static str {
         match self {
             Self::Select => "Select/move/resize (V)",
@@ -1793,7 +2035,7 @@ impl ToolbarButton {
             Self::Eyedropper => "Eyedropper (I)",
             Self::Undo => "Undo (Ctrl+Z)",
             Self::Redo => "Redo (Ctrl+Y)",
-            Self::Color => "Color: click cycles, right-click custom (K)",
+            Self::Color => "Color (K cycles, Shift+K custom)",
             Self::Width => "Stroke width / text size",
             Self::Save => "Save As (S)",
             Self::Copy => "Copy (C or Enter)",
@@ -1806,6 +2048,7 @@ impl ToolbarButton {
 struct ToolbarLayout {
     x: i32,
     y: i32,
+    padding: i32,
     button_size: i32,
     columns: i32,
     rows: i32,
@@ -1851,10 +2094,21 @@ impl ToolbarLayout {
         Self {
             x,
             y,
+            padding,
             button_size,
             columns,
             rows,
         }
+    }
+
+    /// The painted toolbar background: buttons plus padding, as x, y, width, height.
+    fn background(self) -> (i32, i32, i32, i32) {
+        (
+            self.x - self.padding,
+            self.y - self.padding,
+            self.button_size * self.columns + self.padding * 2,
+            self.button_size * self.rows + self.padding * 2,
+        )
     }
 
     fn button_at(self, point: PixelPoint) -> Option<ToolbarButton> {
@@ -1874,12 +2128,345 @@ impl ToolbarLayout {
     }
 }
 
-fn scaled_ui_size(base: i32, scale_factor: f64) -> i32 {
-    let scale_factor = if scale_factor.is_finite() {
-        scale_factor.clamp(1.0, 8.0)
+/// What a press of Esc did, innermost level first.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EscapeStep {
+    DiscardedDraft,
+    ClosedPopup,
+    CancelledInteraction,
+    Deselected,
+    /// Nothing was left to back out of: cancel the capture.
+    Quit,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PopupKind {
+    Color,
+    Width,
+}
+
+impl PopupKind {
+    const fn button(self) -> ToolbarButton {
+        match self {
+            Self::Color => ToolbarButton::Color,
+            Self::Width => ToolbarButton::Width,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PopupItem {
+    Swatch(usize),
+    Custom,
+    Width(usize),
+}
+
+const SWATCH_COLUMNS: usize = 6;
+
+/// Geometry of the color or width popup, in screen pixels.
+#[derive(Clone, Copy, Debug)]
+struct PopupLayout {
+    kind: PopupKind,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    cell: i32,
+    gap: i32,
+    padding: i32,
+}
+
+type PixelBox = (i32, i32, i32, i32);
+
+impl PopupLayout {
+    /// Anchors the popup at its toolbar button, on the side of the toolbar
+    /// away from the selection when there is room, so the selection stays visible.
+    fn new(
+        kind: PopupKind,
+        selection: PixelRect,
+        toolbar: ToolbarLayout,
+        screen_width: u32,
+        screen_height: u32,
+        scale: f64,
+    ) -> Self {
+        let cell = scaled_ui_size(26, scale);
+        let gap = scaled_ui_size(4, scale);
+        let padding = scaled_ui_size(6, scale);
+        let columns = i32::try_from(SWATCH_COLUMNS).unwrap_or(6);
+        let (width, height) = match kind {
+            PopupKind::Color => (
+                columns * cell + (columns - 1) * gap + padding * 2,
+                3 * cell + 2 * gap + padding * 2,
+            ),
+            PopupKind::Width => {
+                let rows = i32::try_from(STROKE_WIDTHS.len()).unwrap_or(4);
+                (
+                    scaled_ui_size(104, scale) + padding * 2,
+                    rows * cell + (rows - 1) * gap + padding * 2,
+                )
+            }
+        };
+        let screen_width = i32::try_from(screen_width).unwrap_or(i32::MAX);
+        let screen_height = i32::try_from(screen_height).unwrap_or(i32::MAX);
+        let index = ToolbarButton::ALL
+            .iter()
+            .position(|button| *button == kind.button())
+            .and_then(|index| i32::try_from(index).ok())
+            .unwrap_or_default();
+        let button_x = toolbar.x + (index % toolbar.columns) * toolbar.button_size;
+        let x = button_x.clamp(0, (screen_width - width).max(0));
+        let (_, toolbar_y, _, toolbar_height) = toolbar.background();
+        let spacing = scaled_ui_size(6, scale);
+        let below = toolbar_y + toolbar_height + spacing;
+        let above = toolbar_y - spacing - height;
+        let toolbar_under_selection = toolbar_y >= selection.y;
+        let y = match (
+            toolbar_under_selection,
+            below + height <= screen_height,
+            above >= 0,
+        ) {
+            (true, true, _) | (false, true, false) => below,
+            (_, _, true) => above,
+            _ => below.min(screen_height - height).max(0),
+        };
+        Self {
+            kind,
+            x,
+            y,
+            width,
+            height,
+            cell,
+            gap,
+            padding,
+        }
+    }
+
+    fn contains(self, point: PixelPoint) -> bool {
+        point.x >= self.x
+            && point.y >= self.y
+            && point.x < self.x + self.width
+            && point.y < self.y + self.height
+    }
+
+    fn items(self) -> impl Iterator<Item = PopupItem> {
+        let (swatches, custom, widths) = match self.kind {
+            PopupKind::Color => (PALETTE.len(), 1, 0),
+            PopupKind::Width => (0, 0, STROKE_WIDTHS.len()),
+        };
+        (0..swatches)
+            .map(PopupItem::Swatch)
+            .chain((0..custom).map(|_| PopupItem::Custom))
+            .chain((0..widths).map(PopupItem::Width))
+    }
+
+    fn item_box(self, item: PopupItem) -> PixelBox {
+        let step = self.cell + self.gap;
+        let left = self.x + self.padding;
+        let top = self.y + self.padding;
+        let columns = i32::try_from(SWATCH_COLUMNS).unwrap_or(6);
+        match item {
+            PopupItem::Swatch(index) => {
+                let index = i32::try_from(index).unwrap_or_default();
+                (
+                    left + (index % columns) * step,
+                    top + (index / columns) * step,
+                    self.cell,
+                    self.cell,
+                )
+            }
+            // The footer row: a read-only current-color bar, then the custom button.
+            PopupItem::Custom => (
+                left + 4 * step,
+                top + 2 * step,
+                2 * self.cell + self.gap,
+                self.cell,
+            ),
+            PopupItem::Width(index) => (
+                left,
+                top + i32::try_from(index).unwrap_or_default() * step,
+                self.width - self.padding * 2,
+                self.cell,
+            ),
+        }
+    }
+
+    /// The read-only bar showing the current color in the color popup's footer.
+    fn current_color_box(self) -> PixelBox {
+        let step = self.cell + self.gap;
+        (
+            self.x + self.padding,
+            self.y + self.padding + 2 * step,
+            4 * self.cell + 3 * self.gap,
+            self.cell,
+        )
+    }
+
+    fn item_at(self, point: PixelPoint) -> Option<PopupItem> {
+        self.items().find(|item| {
+            let (x, y, width, height) = self.item_box(*item);
+            point.x >= x && point.y >= y && point.x < x + width && point.y < y + height
+        })
+    }
+}
+
+fn rgb_value(color: Color) -> u32 {
+    (u32::from(color.red()) << 16) | (u32::from(color.green()) << 8) | u32::from(color.blue())
+}
+
+fn draw_popup(
+    buffer: &mut [u32],
+    width: u32,
+    height: u32,
+    editor: &Editor,
+    layout: PopupLayout,
+    hovered: Option<PopupItem>,
+) {
+    fill_rect(
+        buffer,
+        width,
+        height,
+        layout.x,
+        layout.y,
+        layout.width,
+        layout.height,
+        0x00_171a22,
+    );
+    draw_rect(
+        buffer,
+        width,
+        height,
+        layout.x,
+        layout.y,
+        layout.width - 1,
+        layout.height - 1,
+        0x00_5d6578,
+        1,
+    );
+    let ring = (layout.cell / 12).max(1);
+    if layout.kind == PopupKind::Color {
+        let (x, y, w, h) = layout.current_color_box();
+        fill_rect(buffer, width, height, x, y, w, h, rgb_value(editor.color));
+        draw_rect(buffer, width, height, x, y, w - 1, h - 1, 0x00_8f98ad, 1);
+    }
+    for item in layout.items() {
+        let (x, y, w, h) = layout.item_box(item);
+        let hover = hovered == Some(item);
+        match item {
+            PopupItem::Swatch(index) => {
+                let color = PALETTE[index];
+                fill_rect(buffer, width, height, x, y, w, h, rgb_value(color));
+                let chosen = color == editor.color;
+                let (border, thickness) = match (chosen, hover) {
+                    (true, _) => (0x00_ffffff, ring + 1),
+                    (false, true) => (0x00_ffffff, ring),
+                    (false, false) => (0x00_59617a, 1),
+                };
+                draw_rect(buffer, width, height, x, y, w - 1, h - 1, border, thickness);
+            }
+            PopupItem::Custom => {
+                let background = if hover { 0x00_3a4050 } else { 0x00_242833 };
+                fill_rect(buffer, width, height, x, y, w, h, background);
+                let dot = (h / 9).max(2);
+                for offset in [-1, 0, 1] {
+                    fill_rect(
+                        buffer,
+                        width,
+                        height,
+                        x + w / 2 + offset * (dot * 2 + 1) - dot / 2,
+                        y + h / 2 - dot / 2,
+                        dot,
+                        dot,
+                        0x00ffffff,
+                    );
+                }
+            }
+            PopupItem::Width(index) => {
+                let background = if editor.width_index == index {
+                    0x00_2d74da
+                } else if hover {
+                    0x00_3a4050
+                } else {
+                    0x00_242833
+                };
+                fill_rect(buffer, width, height, x, y, w, h, background);
+                draw_width_sample(buffer, width, height, editor, index, (x, y, w, h));
+            }
+        }
+    }
+}
+
+/// One row of the width popup: the number, plus a sample stroke for drawing tools.
+fn draw_width_sample(
+    buffer: &mut [u32],
+    width: u32,
+    height: u32,
+    editor: &Editor,
+    index: usize,
+    (x, y, w, h): PixelBox,
+) {
+    let text_tool = matches!(editor.tool, Tool::Text | Tool::Callout);
+    let value = if text_tool {
+        TEXT_SIZES[index]
+    } else {
+        STROKE_WIDTHS[index]
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    let label = value.round() as u32;
+    let mut storage = [0_u8; 24];
+    let text = {
+        use std::io::Write as _;
+        let mut cursor = &mut storage[..];
+        let _ = write!(cursor, "{label}");
+        let used = 24 - cursor.len();
+        std::str::from_utf8(&storage[..used]).unwrap_or_default()
+    };
+    let glyph = (h / 14).clamp(1, 3);
+    let inset = h / 4;
+    draw_text(
+        buffer,
+        width,
+        height,
+        x + inset,
+        y + (h - 7 * glyph) / 2,
+        text,
+        0x00ffffff,
+        glyph,
+    );
+    if text_tool {
+        return;
+    }
+    let factor = if editor.tool == Tool::Highlighter {
+        3.5
     } else {
         1.0
     };
+    #[allow(clippy::cast_possible_truncation)]
+    let thickness = ((value * factor).round() as i32).clamp(1, (h - inset).max(1));
+    let line_x = x + w * 2 / 5;
+    let line_y = y + h / 2;
+    draw_line(
+        buffer,
+        width,
+        height,
+        line_x,
+        line_y,
+        x + w - inset,
+        line_y,
+        0x00ffffff,
+        thickness,
+    );
+}
+
+fn sanitized_scale(scale_factor: f64) -> f64 {
+    if scale_factor.is_finite() {
+        scale_factor.clamp(1.0, 8.0)
+    } else {
+        1.0
+    }
+}
+
+fn scaled_ui_size(base: i32, scale_factor: f64) -> i32 {
+    let scale_factor = sanitized_scale(scale_factor);
     #[allow(clippy::cast_possible_truncation)]
     let scaled = (f64::from(base) * scale_factor).round() as i32;
     scaled.max(1)
@@ -1982,10 +2569,15 @@ fn pixel_rect_bounds(rect: PixelRect) -> Bounds {
     .expect("pixel rectangle bounds are finite")
 }
 
-fn selection_resize_handle(selection: PixelRect, point: PixelPoint) -> Option<ResizeHandle> {
+fn selection_resize_handle(
+    selection: PixelRect,
+    point: PixelPoint,
+    hit_radius: f32,
+) -> Option<ResizeHandle> {
     ResizeHandle::at(
         pixel_rect_bounds(selection),
         Point::new(point.x as f32, point.y as f32),
+        hit_radius,
     )
 }
 
@@ -2054,6 +2646,7 @@ fn draw_selection_phase(
     source: &Frame,
     selection: Option<PixelRect>,
     previous: BufferState,
+    scale: f64,
 ) -> Option<raster::Rect> {
     let (width, height) = source_area(source);
     match previous {
@@ -2072,13 +2665,12 @@ fn draw_selection_phase(
         selection,
         0x00ffffff,
     );
-    draw_dimensions(buffer, source.width(), source.height(), selection);
-    let (label_x, label_y) = dimension_label_origin(selection);
+    let label = draw_dimensions(buffer, source.width(), source.height(), selection, scale);
     let label = raster::Rect::from_edges_clipped(
-        i64::from(label_x),
-        i64::from(label_y),
-        i64::from(label_x) + i64::from(DIMENSION_LABEL_WIDTH),
-        i64::from(label_y) + i64::from(DIMENSION_LABEL_HEIGHT),
+        i64::from(label.x),
+        i64::from(label.y),
+        i64::from(label.x) + i64::from(label.width),
+        i64::from(label.y) + i64::from(label.height),
         width,
         height,
     );
@@ -2136,29 +2728,98 @@ fn draw_border(buffer: &mut [u32], width: u32, height: u32, rect: PixelRect, col
     draw_line(buffer, width, height, left, bottom, left, top, color, 1);
 }
 
-fn dimension_label_origin(rect: PixelRect) -> (i32, i32) {
-    let x = rect
-        .right()
-        .saturating_sub(DIMENSION_LABEL_WIDTH)
-        .max(rect.x)
-        .max(0);
-    (x, rect.y.max(0))
+/// Geometry of the size readout shown while dragging a selection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DimensionLabel {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    /// Integer size of one bitmap-font pixel.
+    glyph: i32,
+    padding: i32,
 }
 
-fn draw_dimensions(buffer: &mut [u32], width: u32, height: u32, rect: PixelRect) {
-    let (x, y) = dimension_label_origin(rect);
+/// Places the readout just above the selection's top-left corner so it never
+/// hides the pixels being captured, and falls back to just inside the top-left
+/// corner when the selection touches the top of the screen.
+fn dimension_label(
+    rect: PixelRect,
+    text_len: usize,
+    scale: f64,
+    screen_width: u32,
+) -> DimensionLabel {
+    #[allow(clippy::cast_possible_truncation)]
+    let glyph = sanitized_scale(scale).round().clamp(1.0, 4.0) as i32;
+    let padding = scaled_ui_size(6, scale);
+    let gap = scaled_ui_size(4, scale);
+    let characters = i32::try_from(text_len).unwrap_or(0);
+    // Each glyph is five pixels wide with one pixel of spacing.
+    let width = (characters * 6 - 1).max(0) * glyph + padding * 2;
+    let height = 7 * glyph + padding * 2;
+    let maximum_x = i32::try_from(screen_width)
+        .unwrap_or(i32::MAX)
+        .saturating_sub(width)
+        .max(0);
+    let above = rect.y.saturating_sub(height + gap);
+    let (x, y) = if above >= 0 {
+        (rect.x.clamp(0, maximum_x), above)
+    } else {
+        (
+            rect.x.saturating_add(gap).clamp(0, maximum_x),
+            rect.y.saturating_add(gap).max(0),
+        )
+    };
+    DimensionLabel {
+        x,
+        y,
+        width,
+        height,
+        glyph,
+        padding,
+    }
+}
+
+/// Formats "WIDTHxHEIGHT" into a stack buffer: no allocation per frame.
+fn dimension_text(buffer: &mut [u8; 24], rect: PixelRect) -> &str {
+    use std::io::Write as _;
+    let mut cursor = &mut buffer[..];
+    let _ = write!(cursor, "{}x{}", rect.width, rect.height);
+    let written = 24 - cursor.len();
+    std::str::from_utf8(&buffer[..written]).unwrap_or_default()
+}
+
+fn draw_dimensions(
+    buffer: &mut [u32],
+    width: u32,
+    height: u32,
+    rect: PixelRect,
+    scale: f64,
+) -> DimensionLabel {
+    let mut storage = [0_u8; 24];
+    let text = dimension_text(&mut storage, rect);
+    let label = dimension_label(rect, text.len(), scale, width);
     fill_rect(
         buffer,
         width,
         height,
-        x,
-        y,
-        DIMENSION_LABEL_WIDTH,
-        DIMENSION_LABEL_HEIGHT,
+        label.x,
+        label.y,
+        label.width,
+        label.height,
         0x00_15171d,
     );
-    let text = format!("{}x{}", rect.width, rect.height);
-    draw_text(buffer, width, height, x + 6, y + 6, &text, 0x00ffffff, 1);
+    draw_text(
+        buffer,
+        width,
+        height,
+        label.x + label.padding,
+        label.y + label.padding,
+        text,
+        0x00ffffff,
+        label.glyph,
+    );
+    label
 }
 
 fn draw_toolbar(
@@ -2169,18 +2830,19 @@ fn draw_toolbar(
     layout: ToolbarLayout,
     hovered: Option<ToolbarButton>,
 ) {
-    let toolbar_width = layout.button_size * layout.columns;
-    let toolbar_height = layout.button_size * layout.rows;
+    let (background_x, background_y, background_width, background_height) = layout.background();
     fill_rect(
         buffer,
         width,
         height,
-        layout.x - TOOLBAR_PADDING,
-        layout.y - TOOLBAR_PADDING,
-        toolbar_width + TOOLBAR_PADDING * 2,
-        toolbar_height + TOOLBAR_PADDING * 2,
+        background_x,
+        background_y,
+        background_width,
+        background_height,
         0x00_171a22,
     );
+    let divider_width = (layout.button_size / 24).max(1) * 2;
+    let divider_inset = layout.button_size / 5;
 
     for (index, button) in ToolbarButton::ALL.iter().copied().enumerate() {
         let index = i32::try_from(index).unwrap_or_default();
@@ -2214,7 +2876,65 @@ fn draw_toolbar(
             layout.button_size,
             editor,
         );
+        if let Some(letter) = button.shortcut_letter() {
+            let color = if selected { 0x00_c6dcff } else { 0x00_8f98ad };
+            draw_corner_letter(
+                buffer,
+                width,
+                height,
+                letter,
+                x,
+                y,
+                layout.button_size,
+                color,
+            );
+        }
+        if button.starts_group() {
+            fill_rect(
+                buffer,
+                width,
+                height,
+                x - divider_width / 2,
+                y + divider_inset,
+                divider_width,
+                layout.button_size - divider_inset * 2,
+                0x00_6a728a,
+            );
+        }
     }
+}
+
+/// Draws a tiny shortcut letter in the bottom-right corner of a toolbar button.
+///
+/// The bitmap font is 5x7 pixels, which stays legible at 100% scaling; it grows
+/// in whole pixels with the button. Buttons too small for it go without.
+#[allow(clippy::too_many_arguments)]
+fn draw_corner_letter(
+    buffer: &mut [u32],
+    width: u32,
+    height: u32,
+    letter: char,
+    x: i32,
+    y: i32,
+    button_size: i32,
+    color: u32,
+) {
+    if button_size < MIN_LETTER_BUTTON_SIZE {
+        return;
+    }
+    let glyph = ((button_size * 2 + DEFAULT_BUTTON_SIZE) / (DEFAULT_BUTTON_SIZE * 2)).clamp(1, 3);
+    let mut storage = [0_u8; 4];
+    let text: &str = letter.encode_utf8(&mut storage);
+    draw_text(
+        buffer,
+        width,
+        height,
+        x + button_size - 5 * glyph - 3 * glyph,
+        y + button_size - 7 * glyph - 3 * glyph,
+        text,
+        color,
+        glyph,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2229,6 +2949,14 @@ fn draw_toolbar_icon(
     editor: &Editor,
 ) {
     let mut icon = ToolbarIconPainter::new(buffer, width, height, x, y, size);
+    let unavailable = match button {
+        ToolbarButton::Undo => !editor.document.can_undo(),
+        ToolbarButton::Redo => !editor.document.can_redo(),
+        _ => false,
+    };
+    if unavailable {
+        icon.ink = 0x00_5f6678;
+    }
 
     match button {
         ToolbarButton::Select => {
@@ -2400,6 +3128,7 @@ struct ToolbarIconPainter<'a> {
     origin_y: i32,
     extent: i32,
     stroke: i32,
+    ink: u32,
 }
 
 impl<'a> ToolbarIconPainter<'a> {
@@ -2414,6 +3143,7 @@ impl<'a> ToolbarIconPainter<'a> {
             origin_y: y + (size - extent) / 2,
             extent,
             stroke: (size / 19).clamp(1, 4),
+            ink: 0x00ff_ffff,
         }
     }
 
@@ -2439,7 +3169,7 @@ impl<'a> ToolbarIconPainter<'a> {
             y0,
             x1,
             y1,
-            0x00ffffff,
+            self.ink,
             self.stroke,
         );
     }
@@ -2457,7 +3187,7 @@ impl<'a> ToolbarIconPainter<'a> {
             y0,
             x1,
             y1,
-            0x00ffffff,
+            self.ink,
             thickness,
         );
     }
@@ -2479,7 +3209,7 @@ impl<'a> ToolbarIconPainter<'a> {
             top,
             right - left,
             bottom - top,
-            0x00ffffff,
+            self.ink,
             self.stroke,
         );
     }
@@ -2537,27 +3267,88 @@ impl<'a> ToolbarIconPainter<'a> {
     }
 }
 
-fn draw_shortcut_hints(buffer: &mut [u32], width: u32, height: u32) {
-    let text = "V Select  P Pen  T Text  B Redact  G Crop  K Color  Enter Copy  S Save  Esc Cancel";
-    let size = 13.0;
-    let (text_width, text_height) = measure_text(text, size);
-    let x = 10;
-    let y = i32::try_from(height.saturating_sub(text_height + 16)).unwrap_or_default();
+const HINTS_DEFAULT: &str =
+    "V Select  P Pen  T Text  B Redact  G Crop  K Color  Enter Copy  S Save  Esc Cancel";
+const HINTS_SELECTED: &str =
+    "Delete Remove  Arrows Nudge  K Color  Enter Copy  S Save  Esc Deselect";
+const HINTS_TEXT: &str = "Enter Done  Shift+Enter New line  Esc Discard";
+const HINTS_POPUP: &str = "Click to pick  Esc Close";
+
+/// The hint bar text for what the editor is doing right now.
+fn shortcut_hints(editor: &Editor) -> &'static str {
+    if editor.text_draft.is_some() {
+        HINTS_TEXT
+    } else if editor.popup.is_some() {
+        HINTS_POPUP
+    } else if editor.selected.is_some() {
+        HINTS_SELECTED
+    } else {
+        HINTS_DEFAULT
+    }
+}
+
+/// Where the shortcut hint bar goes: the bottom-left corner, or the top-left
+/// one when the toolbar (or a full-screen selection) would sit under it.
+/// Returns the bar's x, y, width and height.
+fn hint_bar_rect(
+    text_size: (u32, u32),
+    scale: f64,
+    screen_height: i32,
+    toolbar: (i32, i32, i32, i32),
+) -> (i32, i32, i32, i32) {
+    let margin = scaled_ui_size(10, scale);
+    let padding = scaled_ui_size(5, scale);
+    let bar_width = i32::try_from(text_size.0).unwrap_or(i32::MAX / 4) + padding * 2;
+    let bar_height = i32::try_from(text_size.1).unwrap_or(i32::MAX / 4) + padding * 2;
+    let bottom = (
+        margin - padding,
+        screen_height - bar_height - margin,
+        bar_width,
+        bar_height,
+    );
+    let overlaps = |a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)| {
+        a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
+    };
+    if overlaps(bottom, toolbar) {
+        (bottom.0, margin, bar_width, bar_height)
+    } else {
+        bottom
+    }
+}
+
+fn draw_shortcut_hints(
+    buffer: &mut [u32],
+    width: u32,
+    height: u32,
+    scale: f64,
+    toolbar: (i32, i32, i32, i32),
+    text: &str,
+) {
+    #[allow(clippy::cast_possible_truncation)]
+    let size = 13.0 * sanitized_scale(scale) as f32;
+    let text_size = measure_text(text, size);
+    let (x, y, bar_width, bar_height) = hint_bar_rect(
+        text_size,
+        scale,
+        i32::try_from(height).unwrap_or(i32::MAX),
+        toolbar,
+    );
     fill_rect(
         buffer,
         width,
         height,
-        x - 5,
-        y - 5,
-        i32::try_from(text_width + 10).unwrap_or(i32::MAX),
-        i32::try_from(text_height + 10).unwrap_or(i32::MAX),
+        x,
+        y,
+        bar_width,
+        bar_height,
         0x00_171a22,
     );
+    let padding = scaled_ui_size(5, scale);
     draw_text_bgrx(
         buffer,
         width,
         height,
-        Point::new(x as f32, y as f32),
+        Point::new((x + padding) as f32, (y + padding) as f32),
         text,
         Color::WHITE,
         size,
@@ -2571,11 +3362,16 @@ fn draw_tooltip(
     layout: ToolbarLayout,
     button: ToolbarButton,
     text: &str,
+    scale: f64,
 ) {
-    let size = 13.0;
+    #[allow(clippy::cast_possible_truncation)]
+    let size = 13.0 * sanitized_scale(scale) as f32;
     let (text_width, text_height) = measure_text(text, size);
-    let box_width = i32::try_from(text_width + 14).unwrap_or(i32::MAX);
-    let box_height = i32::try_from(text_height + 10).unwrap_or(i32::MAX);
+    let pad_x = scaled_ui_size(7, scale);
+    let pad_y = scaled_ui_size(5, scale);
+    let gap = scaled_ui_size(6, scale);
+    let box_width = i32::try_from(text_width).unwrap_or(i32::MAX / 4) + pad_x * 2;
+    let box_height = i32::try_from(text_height).unwrap_or(i32::MAX / 4) + pad_y * 2;
     let index = ToolbarButton::ALL
         .iter()
         .position(|candidate| *candidate == button)
@@ -2583,9 +3379,9 @@ fn draw_tooltip(
         .unwrap_or_default();
     let button_x = layout.x + (index % layout.columns) * layout.button_size;
     let mut x = button_x + (layout.button_size - box_width) / 2;
-    let mut y = layout.y - box_height - 6;
+    let mut y = layout.y - layout.padding - box_height - gap;
     if y < 0 {
-        y = layout.y + layout.button_size * layout.rows + 6;
+        y = layout.y + layout.button_size * layout.rows + layout.padding + gap;
     }
     x = x.clamp(
         0,
@@ -2618,7 +3414,7 @@ fn draw_tooltip(
         buffer,
         width,
         height,
-        Point::new((x + 7) as f32, (y + 5) as f32),
+        Point::new((x + pad_x) as f32, (y + pad_y) as f32),
         text,
         Color::WHITE,
         size,
@@ -2674,7 +3470,7 @@ fn draw_text_draft(
     );
 }
 
-fn draw_resize_handles(buffer: &mut [u32], width: u32, height: u32, bounds: Bounds) {
+fn draw_resize_handles(buffer: &mut [u32], width: u32, height: u32, bounds: Bounds, radius: i32) {
     let center = bounds.center();
     for point in [
         Point::new(bounds.left(), bounds.top()),
@@ -2692,20 +3488,20 @@ fn draw_resize_handles(buffer: &mut [u32], width: u32, height: u32, bounds: Boun
             buffer,
             width,
             height,
-            x - HANDLE_RADIUS,
-            y - HANDLE_RADIUS,
-            HANDLE_RADIUS * 2 + 1,
-            HANDLE_RADIUS * 2 + 1,
+            x - radius,
+            y - radius,
+            radius * 2 + 1,
+            radius * 2 + 1,
             0x00_ffffff,
         );
         draw_rect(
             buffer,
             width,
             height,
-            x - HANDLE_RADIUS,
-            y - HANDLE_RADIUS,
-            HANDLE_RADIUS * 2,
-            HANDLE_RADIUS * 2,
+            x - radius,
+            y - radius,
+            radius * 2,
+            radius * 2,
             0x00_2d74da,
             1,
         );
@@ -2718,6 +3514,7 @@ fn draw_object_selection(
     height: u32,
     selection: PixelRect,
     local: Bounds,
+    handle_radius: i32,
 ) {
     let bounds = Bounds::new(
         local.left() + selection.x as f32,
@@ -2737,7 +3534,7 @@ fn draw_object_selection(
         0x00_61a0ff,
         1,
     );
-    draw_resize_handles(buffer, width, height, bounds);
+    draw_resize_handles(buffer, width, height, bounds, handle_radius);
 }
 
 fn draw_gesture_preview(
@@ -3236,6 +4033,9 @@ fn fill_rect(
     let y_end = usize::try_from(y.saturating_add(rect_height).max(0))
         .unwrap_or_default()
         .min(usize::try_from(height).unwrap_or_default());
+    if x_start >= x_end {
+        return;
+    }
     for row in y_start..y_end {
         let start = row * width_usize + x_start;
         let end = row * width_usize + x_end;
@@ -3391,6 +4191,24 @@ fn glyph(character: char) -> [u8; 7] {
         '7' => [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
         '8' => [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
         '9' => [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x01, 0x0e],
+        'A' => [0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
+        'B' => [0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e],
+        'C' => [0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e],
+        'D' => [0x1e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1e],
+        'E' => [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f],
+        'G' => [0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f],
+        'H' => [0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
+        'I' => [0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f],
+        'M' => [0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'O' => [0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
+        'P' => [0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10],
+        'Q' => [0x0e, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0d],
+        'R' => [0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11],
+        'S' => [0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e],
+        'T' => [0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0a, 0x04],
         'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
         'Y' => [0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04],
         'X' => [0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11],
@@ -3424,6 +4242,8 @@ mod tests {
             selected: None,
             manipulation_base: None,
             committed_preview: None,
+            ui_scale: 1.0,
+            popup: None,
         }
     }
 
@@ -3455,7 +4275,11 @@ mod tests {
     }
 
     /// The previous selection frame: dim everything, then decorate.
-    fn reference_selection_frame(source: &Frame, selection: Option<PixelRect>) -> Vec<u32> {
+    fn reference_selection_frame(
+        source: &Frame,
+        selection: Option<PixelRect>,
+        scale: f64,
+    ) -> Vec<u32> {
         let mut buffer = reference_dimmed(source);
         if let Some(selection) = selection {
             let width = usize::try_from(source.width()).unwrap();
@@ -3475,13 +4299,18 @@ mod tests {
                 selection,
                 0x00ffffff,
             );
-            draw_dimensions(&mut buffer, source.width(), source.height(), selection);
+            draw_dimensions(
+                &mut buffer,
+                source.width(),
+                source.height(),
+                selection,
+                scale,
+            );
         }
         buffer
     }
 
-    #[test]
-    fn incremental_selection_frames_match_full_repaints() {
+    fn assert_incremental_matches(scale: f64) {
         let source = noisy_frame(97, 61);
         let corners = [
             ((10, 10), (40, 30)),
@@ -3500,14 +4329,380 @@ mod tests {
                 PixelRect::between(PixelPoint { x: x0, y: y0 }, PixelPoint { x: x1, y: y1 })
                     .expect("non-empty selection")
             });
-            let content = draw_selection_phase(&mut buffer, &source, selection, state);
+            let content = draw_selection_phase(&mut buffer, &source, selection, state, scale);
             state = BufferState::Selection(content);
             assert_eq!(
                 buffer,
-                reference_selection_frame(&source, selection),
+                reference_selection_frame(&source, selection, scale),
                 "step {step}"
             );
         }
+    }
+
+    #[test]
+    fn incremental_selection_frames_match_full_repaints() {
+        assert_incremental_matches(1.0);
+    }
+
+    #[test]
+    fn incremental_selection_frames_match_full_repaints_on_high_density_displays() {
+        assert_incremental_matches(1.5);
+        assert_incremental_matches(2.0);
+    }
+
+    #[test]
+    fn size_readout_sits_above_the_selection_and_stays_on_screen() {
+        let selection = PixelRect {
+            x: 200,
+            y: 100,
+            width: 300,
+            height: 200,
+        };
+        let label = dimension_label(selection, 7, 1.0, 1920);
+        assert_eq!((label.x, label.y + label.height < selection.y), (200, true));
+
+        // Near the right edge the label slides left instead of leaving the screen.
+        let edge = PixelRect {
+            x: 1900,
+            ..selection
+        };
+        let label = dimension_label(edge, 7, 1.0, 1920);
+        assert_eq!(label.x + label.width, 1920);
+
+        // At the very top there is no room above, so it moves just inside.
+        let top = PixelRect { y: 0, ..selection };
+        let label = dimension_label(top, 7, 1.0, 1920);
+        assert!(label.y >= top.y && label.y < top.y + label.height);
+
+        // Bigger displays get a bigger readout.
+        let large = dimension_label(selection, 7, 2.0, 3840);
+        let small = dimension_label(selection, 7, 1.0, 3840);
+        assert!(large.height > small.height && large.width > small.width);
+    }
+
+    #[test]
+    fn dimension_text_formats_without_allocating() {
+        let mut storage = [0_u8; 24];
+        let rect = PixelRect {
+            x: 0,
+            y: 0,
+            width: u32::MAX,
+            height: u32::MAX,
+        };
+        assert_eq!(dimension_text(&mut storage, rect), "4294967295x4294967295");
+        let small = PixelRect {
+            width: 460,
+            height: 280,
+            ..rect
+        };
+        assert_eq!(dimension_text(&mut storage, small), "460x280");
+    }
+
+    #[test]
+    fn hint_bar_moves_out_from_under_the_toolbar() {
+        let toolbar = ToolbarLayout::for_selection(
+            PixelRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            1920,
+            1080,
+            1.5,
+        );
+        assert!(toolbar.y + toolbar.button_size * toolbar.rows > 1000);
+        let (_, y, _, _) = hint_bar_rect((480, 18), 1.5, 1080, toolbar.background());
+        assert!(y < 100, "a full-screen selection pushes the bar to the top");
+        let (_, y, _, height) = hint_bar_rect((480, 18), 1.5, 1080, (500, 200, 400, 100));
+        assert!(
+            y + height <= 1080 && y > 900,
+            "otherwise it stays at the bottom"
+        );
+    }
+
+    #[test]
+    fn every_shortcut_letter_has_a_glyph_and_matches_its_tooltip() {
+        for button in ToolbarButton::ALL {
+            let Some(letter) = button.shortcut_letter() else {
+                continue;
+            };
+            assert!(glyph(letter).iter().any(|row| *row != 0), "{letter}");
+            assert!(
+                button.tooltip().contains(&format!("({letter}"))
+                    || button.tooltip().contains(&format!("or {letter}")),
+                "{button:?} tooltip {:?} should name its shortcut {letter}",
+                button.tooltip()
+            );
+        }
+    }
+
+    #[test]
+    fn corner_letters_stay_inside_their_button_and_skip_tiny_buttons() {
+        let mut buffer = vec![0_u32; 48 * 48];
+        draw_corner_letter(&mut buffer, 48, 48, 'P', 4, 4, 38, 0xffffff);
+        let painted: Vec<usize> = (0..48 * 48).filter(|index| buffer[*index] != 0).collect();
+        assert!(!painted.is_empty());
+        assert!(painted.iter().all(|index| {
+            let (px, py) = (index % 48, index / 48);
+            (4..42).contains(&px) && (4..42).contains(&py)
+        }));
+        let mut small = vec![0_u32; 48 * 48];
+        draw_corner_letter(&mut small, 48, 48, 'P', 4, 4, 24, 0xffffff);
+        assert!(small.iter().all(|pixel| *pixel == 0));
+    }
+
+    #[test]
+    fn popups_stay_on_screen_and_every_item_is_reachable() {
+        let selection = PixelRect {
+            x: 100,
+            y: 100,
+            width: 400,
+            height: 300,
+        };
+        for (scale, screen) in [(1.0, (1280, 800)), (1.5, (1280, 800)), (2.0, (3840, 2160))] {
+            let toolbar = ToolbarLayout::for_selection(selection, screen.0, screen.1, scale);
+            for kind in [PopupKind::Color, PopupKind::Width] {
+                let layout = PopupLayout::new(kind, selection, toolbar, screen.0, screen.1, scale);
+                assert!(layout.x >= 0 && layout.y >= 0, "{kind:?} at {scale}");
+                assert!(layout.x + layout.width <= i32::try_from(screen.0).unwrap());
+                assert!(layout.y + layout.height <= i32::try_from(screen.1).unwrap());
+                for item in layout.items() {
+                    let (x, y, w, h) = layout.item_box(item);
+                    let center = PixelPoint {
+                        x: x + w / 2,
+                        y: y + h / 2,
+                    };
+                    assert_eq!(layout.item_at(center), Some(item));
+                    assert!(layout.contains(center));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn popup_opens_on_the_side_of_the_toolbar_with_room() {
+        let bottom = PixelRect {
+            x: 100,
+            y: 500,
+            width: 300,
+            height: 280,
+        };
+        let toolbar = ToolbarLayout::for_selection(bottom, 1280, 800, 1.0);
+        let layout = PopupLayout::new(PopupKind::Color, bottom, toolbar, 1280, 800, 1.0);
+        let (_, toolbar_y, _, _) = toolbar.background();
+        assert!(
+            layout.y + layout.height <= toolbar_y,
+            "the toolbar is above the selection, so the popup goes further up"
+        );
+        let top = PixelRect {
+            y: 20,
+            height: 100,
+            ..bottom
+        };
+        let toolbar = ToolbarLayout::for_selection(top, 1280, 800, 1.0);
+        let layout = PopupLayout::new(PopupKind::Width, top, toolbar, 1280, 800, 1.0);
+        let (_, toolbar_y, _, toolbar_height) = toolbar.background();
+        assert!(layout.y >= toolbar_y + toolbar_height);
+    }
+
+    #[test]
+    fn color_popup_has_a_swatch_per_preset_plus_custom() {
+        let toolbar = ToolbarLayout::for_selection(
+            PixelRect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            },
+            1280,
+            800,
+            1.0,
+        );
+        let layout = PopupLayout::new(
+            PopupKind::Color,
+            PixelRect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            },
+            toolbar,
+            1280,
+            800,
+            1.0,
+        );
+        assert_eq!(layout.items().count(), PALETTE.len() + 1);
+        let width = PopupLayout::new(
+            PopupKind::Width,
+            PixelRect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            },
+            toolbar,
+            1280,
+            800,
+            1.0,
+        );
+        assert_eq!(width.items().count(), STROKE_WIDTHS.len());
+        assert!((8..=12).contains(&PALETTE.len()));
+    }
+
+    #[test]
+    fn cycling_colors_walks_the_palette_and_wraps() {
+        let mut editor = test_editor();
+        editor.color = PALETTE[PALETTE.len() - 1];
+        assert!(editor.cycle_color().expect("cycle"));
+        assert_eq!(editor.color, PALETTE[0]);
+        assert!(editor.cycle_color().expect("cycle"));
+        assert_eq!(editor.color, PALETTE[1]);
+        editor.color = Color::rgba(1, 2, 3, 255);
+        assert!(editor.cycle_color().expect("cycle from a custom color"));
+        assert_eq!(editor.color, PALETTE[0]);
+    }
+
+    #[test]
+    fn popup_toggles_per_kind() {
+        let mut editor = test_editor();
+        editor.toggle_popup(PopupKind::Color);
+        assert_eq!(editor.popup, Some(PopupKind::Color));
+        editor.toggle_popup(PopupKind::Width);
+        assert_eq!(editor.popup, Some(PopupKind::Width));
+        editor.toggle_popup(PopupKind::Width);
+        assert_eq!(editor.popup, None);
+    }
+
+    #[test]
+    fn popups_draw_without_panicking_at_the_screen_edge() {
+        let editor = test_editor();
+        let toolbar = ToolbarLayout::for_selection(
+            PixelRect {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 8,
+            },
+            64,
+            48,
+            1.0,
+        );
+        for kind in [PopupKind::Color, PopupKind::Width] {
+            let layout = PopupLayout::new(
+                kind,
+                PixelRect {
+                    x: 0,
+                    y: 0,
+                    width: 100,
+                    height: 100,
+                },
+                toolbar,
+                64,
+                48,
+                1.0,
+            );
+            let mut buffer = vec![0_u32; 64 * 48];
+            draw_popup(&mut buffer, 64, 48, &editor, layout, None);
+            assert!(buffer.iter().any(|pixel| *pixel != 0));
+        }
+    }
+
+    #[test]
+    fn escape_backs_out_one_level_at_a_time() {
+        let mut editor = test_editor();
+        editor.document.add(
+            Annotation::line(
+                Point::new(0.0, 0.0),
+                Point::new(3.0, 3.0),
+                StrokeStyle::default(),
+            )
+            .expect("line"),
+        );
+        editor.selected = Some(0);
+        editor.popup = Some(PopupKind::Color);
+        editor.text_draft = Some(TextDraft {
+            position: Point::new(1.0, 1.0),
+            callout_anchor: None,
+            text: "typing".to_owned(),
+            color: Color::WHITE,
+            size: 14.0,
+        });
+        editor.gesture = Some(line_gesture(Tool::Line, StrokeStyle::default()));
+
+        let steps: Vec<EscapeStep> = (0..5).map(|_| editor.escape().expect("escape")).collect();
+        assert_eq!(
+            steps,
+            [
+                EscapeStep::DiscardedDraft,
+                EscapeStep::ClosedPopup,
+                EscapeStep::CancelledInteraction,
+                EscapeStep::Deselected,
+                EscapeStep::Quit,
+            ]
+        );
+        assert_eq!(editor.document.len(), 1, "Esc never deletes annotations");
+    }
+
+    #[test]
+    fn hint_bar_text_follows_the_editor_state() {
+        let mut editor = test_editor();
+        assert_eq!(shortcut_hints(&editor), HINTS_DEFAULT);
+        editor.selected = Some(0);
+        assert_eq!(shortcut_hints(&editor), HINTS_SELECTED);
+        editor.popup = Some(PopupKind::Width);
+        assert_eq!(shortcut_hints(&editor), HINTS_POPUP);
+        editor.text_draft = Some(TextDraft {
+            position: Point::new(0.0, 0.0),
+            callout_anchor: None,
+            text: String::new(),
+            color: Color::WHITE,
+            size: 14.0,
+        });
+        assert_eq!(shortcut_hints(&editor), HINTS_TEXT);
+        assert!(HINTS_DEFAULT.ends_with("Esc Cancel") && HINTS_SELECTED.ends_with("Esc Deselect"));
+    }
+
+    #[test]
+    fn fill_rect_ignores_rectangles_entirely_off_screen() {
+        let mut buffer = vec![0_u32; 8 * 8];
+        fill_rect(&mut buffer, 8, 8, 20, 2, 5, 5, 1);
+        fill_rect(&mut buffer, 8, 8, -9, 2, 5, 5, 1);
+        fill_rect(&mut buffer, 8, 8, 2, 20, 5, 5, 1);
+        assert!(buffer.iter().all(|pixel| *pixel == 0));
+    }
+
+    #[test]
+    fn handles_scale_with_the_display() {
+        let mut editor = test_editor();
+        assert_eq!(editor.handle_radius(), HANDLE_RADIUS);
+        editor.ui_scale = 2.0;
+        assert_eq!(editor.handle_radius(), HANDLE_RADIUS * 2);
+        assert!((editor.hit_radius() - HANDLE_HIT_RADIUS * 2.0).abs() < f32::EPSILON);
+        editor.ui_scale = f64::NAN;
+        assert_eq!(editor.handle_radius(), HANDLE_RADIUS);
+    }
+
+    #[test]
+    fn unavailable_history_buttons_are_drawn_dimmed() {
+        let mut editor = test_editor();
+        let paint = |editor: &Editor| {
+            let mut buffer = vec![0_u32; 48 * 48];
+            draw_toolbar_icon(&mut buffer, 48, 48, ToolbarButton::Undo, 8, 8, 32, editor);
+            buffer
+        };
+        let disabled = paint(&editor);
+        let brightest = |buffer: &[u32]| buffer.iter().map(|pixel| pixel & 0xff).max().unwrap_or(0);
+        assert!(brightest(&disabled) < 0xff);
+        editor.document.add(
+            Annotation::line(
+                Point::new(0.0, 0.0),
+                Point::new(3.0, 3.0),
+                StrokeStyle::default(),
+            )
+            .expect("line"),
+        );
+        assert_eq!(brightest(&paint(&editor)), 0xff);
     }
 
     #[test]

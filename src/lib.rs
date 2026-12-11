@@ -9,6 +9,7 @@ pub mod layout;
 pub mod menu_icons;
 pub mod png_parallel;
 pub mod raster;
+pub mod snap;
 
 #[cfg(target_os = "windows")]
 pub mod platform;

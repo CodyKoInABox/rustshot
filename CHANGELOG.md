@@ -8,6 +8,29 @@ internal Rust library crate.
 
 ### Added
 
+- **Repeat last region**: an optional global shortcut (off by default; set it in Settings under
+  Keyboard shortcuts) and a tray menu item that capture the last selected region again with no
+  overlay, then copy and/or autosave like a normal region capture. The region is remembered in
+  memory only. If it is no longer on screen, for example after unplugging a monitor, RustShot says
+  so instead of capturing something else. The new `repeat_region_shortcut` key in `config.toml` is
+  omitted while unset, so older versions can still read the file.
+- **Color and width popups.** Clicking the editor's color button opens a palette of 12 preset
+  swatches (the current one is ringed), a bar showing the current color, and a "..." button for
+  the custom color dialog; clicking the width button opens a list of the four stroke widths (or
+  text sizes with the text tools). They close when you pick, press Esc, or click elsewhere, scale
+  with the display, and open on the side of the toolbar away from the selection.
+- Tiny **shortcut letters** in the corner of the toolbar buttons (and in the tooltips), for
+  example the P on the pen. They are drawn with the built-in 5x7 bitmap font, so they stay
+  legible at 100% scaling, and are skipped on buttons too narrow for them.
+- The hint bar changes with what you are doing: typing text, a popup being open, or an object
+  being selected.
+- **Snap to windows** in the region selector. Before you drag, RustShot highlights the visible
+  window under the pointer, using its real frame bounds (without the invisible resize border).
+  Click once to select exactly that window, or drag for a free region as before. Minimized,
+  cloaked (other virtual desktops), click-through and fully transparent windows, the desktop and
+  RustShot's own windows are ignored, and overlapping windows follow their on-screen order. The
+  window list is read once when the overlay opens, so pointer moves stay cheap. Turn it off with
+  **Snap to windows** in Settings (or `snap_to_windows = false` in `config.toml`).
 - Editor keyboard: **Ctrl+C**, **Ctrl+S** and **Ctrl+P** copy, save and print (they did nothing
   before), **Ctrl+Shift+Z** redoes, and the **arrow keys** nudge the selected object by 1 px
   (10 px with Shift) or, with the crop tool, move the captured region.
@@ -40,6 +63,16 @@ internal Rust library crate.
 
 ### Changed
 
+- **Esc steps back one level at a time**: it closes an open popup or discards the text or
+  callout being typed, then cancels a drag, then deselects the selected object, and only then
+  cancels the capture. Esc never deletes annotations.
+- **K now cycles the preset colors** (the palette grew from 6 to 12) and **Shift+K** opens the
+  custom color dialog. K used to open the dialog; right-clicking the color button still does.
+- The selection size readout now sits just above the selection's top-left corner instead of over
+  its top-right pixels, scales with the display, and slides inside only when the selection
+  touches the top of the screen. Formatting it no longer allocates on every drag frame.
+- The editor toolbar shows thin dividers between its tool, history, style and output groups, and
+  dims the Undo and Redo icons when there is nothing to undo or redo.
 - Saving a PNG at the default and best compression settings now uses every core (up to 8): the
   image is filtered and compressed in horizontal bands in parallel and joined into one standard
   zlib stream. File sizes are within 1% of before (usually 0.1–1.5% smaller) and the files read in
@@ -83,6 +116,12 @@ internal Rust library crate.
 
 ### Fixed
 
+- A drawing helper no longer panics when asked to fill a rectangle that lies entirely off the
+  right edge of the screen.
+- On high-DPI displays the editor's resize handles, their hit areas, the tooltips and the
+  shortcut hint bar stayed at their 96 DPI size. They now scale with the display like the
+  toolbar. The hint bar also no longer covers the toolbar's bottom row when the selection fills
+  the screen; it moves to the top-left corner instead.
 - Clicking an object with the Select tool no longer makes every annotation disappear from the
   editor until the next edit (the export was always correct).
 - A pointer image Windows cannot describe (some hidden or custom cursors) no longer aborts the
