@@ -151,6 +151,11 @@ fn report_text(config: &Config, log_path: &std::path::Path, recent_log: &str) ->
     let _ = writeln!(report, "Snap to windows: {}", config.snap_to_windows);
     let _ = writeln!(
         report,
+        "Region selector covers all displays: {}",
+        config.region_all_displays
+    );
+    let _ = writeln!(
+        report,
         "Repeat-region shortcut: {}",
         config
             .repeat_region_shortcut

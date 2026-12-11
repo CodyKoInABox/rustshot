@@ -112,6 +112,31 @@ pub struct Overlay {
     damage_only: bool,
     /// Window snapping: the windows captured when the overlay opened plus hover/click state.
     snap: SnapState,
+    /// How many times the window was put back on the captured area after Windows moved or
+    /// resized it (for example a DPI change while it spans monitors). Capped so a window the
+    /// system keeps adjusting cannot cause a resize loop.
+    realign_attempts: u8,
+}
+
+/// Largest number of corrections per overlay; one or two normally suffice.
+const MAX_REALIGN_ATTEMPTS: u8 = 4;
+
+/// Whether the overlay window no longer sits exactly on the captured area. Pointer and paint
+/// coordinates are screenshot pixels, so any offset or size change would misalign the selection.
+fn geometry_differs(
+    expected_origin: PhysicalPoint,
+    expected_size: PhysicalSize<u32>,
+    position: Option<PhysicalPosition<i32>>,
+    size: PhysicalSize<u32>,
+) -> bool {
+    // A hidden or minimized window can report an empty size; nothing to correct then.
+    if size.width == 0 || size.height == 0 {
+        return false;
+    }
+    size != expected_size
+        || position.is_some_and(|position| {
+            position.x != expected_origin.x() || position.y != expected_origin.y()
+        })
 }
 
 impl Overlay {
@@ -168,7 +193,29 @@ impl Overlay {
             buffer_state: BufferState::Unknown,
             damage_only: false,
             snap: SnapState::new(snap),
+            realign_attempts: 0,
         })
+    }
+
+    /// Puts the window back over the captured area if Windows moved or resized it.
+    fn keep_window_on_capture(&mut self) {
+        if self.realign_attempts >= MAX_REALIGN_ATTEMPTS {
+            return;
+        }
+        let origin = self.source.origin();
+        let size = PhysicalSize::new(self.source.width(), self.source.height());
+        if !geometry_differs(
+            origin,
+            size,
+            self.window.outer_position().ok(),
+            self.window.inner_size(),
+        ) {
+            return;
+        }
+        self.realign_attempts += 1;
+        self.window
+            .set_outer_position(PhysicalPosition::new(origin.x(), origin.y()));
+        let _ = self.window.request_inner_size(size);
     }
 
     #[must_use]
@@ -203,10 +250,25 @@ impl Overlay {
     }
 
     /// Handles input and returns an export action when the session is done.
-    pub fn handle_event(&mut self, event: WindowEvent) -> OverlayOutcome {
+    pub fn handle_event(&mut self, mut event: WindowEvent) -> OverlayOutcome {
+        if let WindowEvent::ScaleFactorChanged {
+            inner_size_writer, ..
+        } = &mut event
+        {
+            // Windows suggests a rescaled size when the window's DPI changes (a window that
+            // spans monitors, or one opened on a monitor with another scale). The captured
+            // pixels never change size, so keep the window exactly as large as the screenshot.
+            let _ = inner_size_writer
+                .request_inner_size(PhysicalSize::new(self.source.width(), self.source.height()));
+        }
         match event {
             WindowEvent::CloseRequested => OverlayOutcome::Cancel,
+            WindowEvent::Moved(_) => {
+                self.keep_window_on_capture();
+                OverlayOutcome::None
+            }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.keep_window_on_capture();
                 let scale = self.window.scale_factor();
                 if let Some(editor) = &mut self.editor {
                     editor.ui_scale = scale;
@@ -4294,6 +4356,36 @@ fn glyph(character: char) -> [u8; 7] {
 mod tests {
     use super::*;
     use rustshot::annotation::flatten;
+
+    #[test]
+    fn window_geometry_is_corrected_only_when_it_leaves_the_captured_area() {
+        let origin = PhysicalPoint::new(-3840, -200);
+        let size = PhysicalSize::new(7680, 2160);
+        let at_origin = Some(PhysicalPosition::new(-3840, -200));
+
+        assert!(!geometry_differs(origin, size, at_origin, size));
+        assert!(!geometry_differs(origin, size, None, size));
+        // A DPI change may rescale the window or move it to the suggested position.
+        assert!(geometry_differs(
+            origin,
+            size,
+            at_origin,
+            PhysicalSize::new(5120, 1440)
+        ));
+        assert!(geometry_differs(
+            origin,
+            size,
+            Some(PhysicalPosition::new(-3000, 0)),
+            size
+        ));
+        // Hidden or minimized windows report an empty size and are left alone.
+        assert!(!geometry_differs(
+            origin,
+            size,
+            Some(PhysicalPosition::new(0, 0)),
+            PhysicalSize::new(0, 0)
+        ));
+    }
 
     fn test_editor() -> Editor {
         let frame = Frame::new(PhysicalPoint::new(-20, 30), 8, 8, vec![255; 8 * 8 * 4])
