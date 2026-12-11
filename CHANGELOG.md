@@ -47,6 +47,11 @@ internal Rust library crate.
 
 ### Changed
 
+- The selection size readout now sits just above the selection's top-left corner instead of over
+  its top-right pixels, scales with the display, and slides inside only when the selection
+  touches the top of the screen. Formatting it no longer allocates on every drag frame.
+- The editor toolbar shows thin dividers between its tool, history, style and output groups, and
+  dims the Undo and Redo icons when there is nothing to undo or redo.
 - The clipboard is now owned by a small hidden window on its own thread instead of the editor
   window, so clipboard data does not depend on the editor's lifetime.
 - The Settings dialog is regrouped into General, Keyboard shortcuts, Capture, and Saving and image
@@ -84,6 +89,10 @@ internal Rust library crate.
 
 ### Fixed
 
+- On high-DPI displays the editor's resize handles, their hit areas, the tooltips and the
+  shortcut hint bar stayed at their 96 DPI size. They now scale with the display like the
+  toolbar. The hint bar also no longer covers the toolbar's bottom row when the selection fills
+  the screen; it moves to the top-left corner instead.
 - Clicking an object with the Select tool no longer makes every annotation disappear from the
   editor until the next edit (the export was always correct).
 - A pointer image Windows cannot describe (some hidden or custom cursors) no longer aborts the
