@@ -7,6 +7,12 @@ internal Rust library crate.
 ## [Unreleased]
 
 ### Added
+- **Close all pins** in the tray menu, shown only while at least one pin is open.
+- **Optional shortcut to pin the clipboard image.** Set `pin_clipboard_shortcut` in `config.toml`
+  (unset by default, and not written to the file while unset). It pins the image on the clipboard at
+  the mouse pointer. The Settings window does not edit it yet, and saving Settings keeps it.
+- Pinned screenshots are smoothed when zoomed in, not only when zoomed out; at 100% the pixels stay
+  exact. New pins start with the opacity last chosen on any pin.
 
 - **Pin to screen.** In the editor, the new last toolbar button or the `F` key pins the image,
   annotations included, as a borderless always-on-top window at the place it was captured, and

@@ -135,6 +135,18 @@ closes the editor. Pin as many as you like; they stay until you close them.
 A pin holds one copy of the image in memory (a 1920x1080 image is 7.9 MiB) and does nothing while
 it sits there: no timer, no thread, no repaint. Copy and Save As use the original image, not the zoomed one.
 
+Zoomed pins are smoothed: above or below 100% the image is drawn with Windows' halftone filter,
+which softens enlarged pixels and averages shrunken ones. At 100% the pixels are copied exactly.
+While the wheel is still turning the pin uses a faster filter and redraws smoothly once the wheel
+rests. A new pin starts with the opacity you last chose on any pin (kept until RustShot exits).
+
+**Close all pins** appears in the tray menu while at least one pin is open.
+
+**Pin the clipboard image** with an optional global shortcut, off by default. Set
+`pin_clipboard_shortcut` in `config.toml` (for example `pin_clipboard_shortcut = "Ctrl+Shift+F9"`;
+the Settings window has no field for it yet). It pins the image on the clipboard, from RustShot or
+any other program, at the mouse pointer. The key is left out of `config.toml` while it is unset.
+
 Secure redaction is flattened into opaque black pixels in the exported image. Pixelation is also
 applied directly to exported pixels rather than stored as a removable overlay.
 

@@ -49,6 +49,10 @@ pub struct Config {
     /// can still read it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repeat_region_shortcut: Option<Shortcut>,
+    /// Optional shortcut that pins the image on the clipboard to the screen. Unset by default,
+    /// and omitted from the file while unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_clipboard_shortcut: Option<Shortcut>,
     /// Directory used by the immediate full-screen capture workflow.
     pub autosave_directory: PathBuf,
     /// File format used when encoding screenshots.
@@ -243,6 +247,25 @@ impl Config {
                 });
             }
         }
+        if let Some(shortcut) = &self.pin_clipboard_shortcut {
+            let pin =
+                shortcut
+                    .as_hotkey()
+                    .map_err(|source| ConfigValidationError::InvalidShortcut {
+                        binding: ShortcutBinding::PinClipboard,
+                        shortcut: shortcut.as_str().to_owned(),
+                        reason: source.to_string(),
+                    })?;
+            let repeat = self
+                .repeat_region_shortcut
+                .as_ref()
+                .and_then(|other| other.as_hotkey().ok());
+            if pin == fullscreen || pin == region || Some(pin) == repeat {
+                return Err(ConfigValidationError::DuplicateShortcuts {
+                    shortcut: shortcut.as_str().to_owned(),
+                });
+            }
+        }
 
         if !(1..=100).contains(&self.jpeg_quality) {
             return Err(ConfigValidationError::InvalidJpegQuality(self.jpeg_quality));
@@ -274,6 +297,7 @@ impl Default for Config {
             fullscreen_shortcut: default_shortcut(DEFAULT_FULLSCREEN_SHORTCUT),
             region_shortcut: default_shortcut(DEFAULT_REGION_SHORTCUT),
             repeat_region_shortcut: None,
+            pin_clipboard_shortcut: None,
             autosave_directory: default_autosave_directory(),
             image_format: ScreenshotFormat::default(),
             jpeg_quality: DEFAULT_JPEG_QUALITY,
@@ -609,6 +633,8 @@ pub enum ShortcutBinding {
     Region,
     /// Capturing the last selected region again without the overlay.
     RepeatRegion,
+    /// Pinning the image on the clipboard.
+    PinClipboard,
 }
 
 impl fmt::Display for ShortcutBinding {
@@ -617,6 +643,7 @@ impl fmt::Display for ShortcutBinding {
             Self::Fullscreen => formatter.write_str("fullscreen"),
             Self::Region => formatter.write_str("region"),
             Self::RepeatRegion => formatter.write_str("repeat-region"),
+            Self::PinClipboard => formatter.write_str("pin-clipboard"),
         }
     }
 }
@@ -923,6 +950,7 @@ mod tests {
             fullscreen_shortcut: Shortcut::new("alt+F8").expect("valid shortcut"),
             region_shortcut: Shortcut::new("alt+F9").expect("valid shortcut"),
             repeat_region_shortcut: Some(Shortcut::new("alt+F7").expect("valid shortcut")),
+            pin_clipboard_shortcut: None,
             autosave_directory: PathBuf::from(r"C:\Screenshots"),
             image_format: ScreenshotFormat::Jpeg,
             jpeg_quality: 73,
@@ -1007,6 +1035,34 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn pin_clipboard_shortcut_is_unset_by_default_and_only_written_when_set() {
+        let mut config = Config::default();
+        assert_eq!(config.pin_clipboard_shortcut, None);
+        let text = toml::to_string(&config).unwrap();
+        assert!(!text.contains("pin_clipboard_shortcut"), "{text}");
+        config.pin_clipboard_shortcut = Some(Shortcut::new("control+shift+F9").unwrap());
+        assert_eq!(config.validate(), Ok(()));
+        let decoded: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            decoded.pin_clipboard_shortcut,
+            config.pin_clipboard_shortcut
+        );
+        config.pin_clipboard_shortcut =
+            Some(Shortcut::new(super::DEFAULT_REGION_SHORTCUT).unwrap());
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigValidationError::DuplicateShortcuts { .. })
+        ));
+        config.pin_clipboard_shortcut = config.repeat_region_shortcut.clone();
+        config.repeat_region_shortcut = Some(Shortcut::new("alt+F7").unwrap());
+        config.pin_clipboard_shortcut = config.repeat_region_shortcut.clone();
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigValidationError::DuplicateShortcuts { .. })
+        ));
+    }
+
     fn region_across_all_displays_is_off_by_default_and_only_written_when_on() {
         assert!(!Config::default().region_all_displays);
         let serialized = toml::to_string_pretty(&Config::default()).expect("serializes");
