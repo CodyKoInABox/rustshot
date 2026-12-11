@@ -26,7 +26,7 @@ internal Rust library crate.
   to the executable (1.3%).
 
 ### Fixed
-- **Editor hint bar on small screens.** In Brazilian Portuguese at 1024 px wide and 144 DPI, the
+- **Editor hint bar on small screens.** In Brazilian Portuguese at 1024 px wide and 144 DPI (under Wine), the
   shortcut hint bar ran past the right edge of the screen and cut off "Esc Cancelar". When the bar
   doesn't fit, it now leaves out its lowest-priority items, whole items only, starting with Color.
 

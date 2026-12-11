@@ -4896,6 +4896,10 @@ mod tests {
         assert_eq!(dimension_text(&mut storage, small), "460x280");
     }
 
+    fn items_of(text: &str) -> Vec<&str> {
+        text.split("  ").collect()
+    }
+
     #[test]
     fn default_hint_bar_fits_small_screens_in_both_languages() {
         use rustshot::i18n::{text_in, Language};
@@ -4923,16 +4927,27 @@ mod tests {
                         .split("  ")
                         .all(|item| rest.any(|known| *known == item)));
                     assert!(shown.ends_with(items[9]), "Cancel stays: {shown:?}");
-                    let narrow = screen_width == 1024
-                        && scale == 1.5
-                        && language == Language::PortugueseBrazil;
-                    assert_eq!(
-                        shown == full,
-                        !narrow,
-                        "{language:?} at {screen_width} px, scale {scale}: {shown:?}"
-                    );
                 }
             }
+            // Narrow enough that items must go: whole items only, lowest priority first.
+            #[allow(clippy::cast_possible_truncation)]
+            let size = 13.0 * 1.5_f64 as f32;
+            let shown = fitted_hints(full, size, 1.5, 700);
+            let right = scaled_ui_size(10, 1.5) - scaled_ui_size(5, 1.5)
+                + i32::try_from(measure_text(&shown, size).0).unwrap()
+                + scaled_ui_size(5, 1.5) * 2;
+            assert!(
+                right <= 700,
+                "{language:?} at 700 px: {shown:?} ends at {right}"
+            );
+            assert!(
+                shown != full && !shown.contains(items_of(full)[5]),
+                "{shown:?}"
+            );
+            assert!(
+                shown.ends_with(items_of(full)[9]),
+                "Cancel stays: {shown:?}"
+            );
         }
     }
 
