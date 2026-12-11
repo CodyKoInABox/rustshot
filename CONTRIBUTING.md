@@ -6,7 +6,7 @@ discussed in a GitHub issue before implementation.
 
 ## Development environment
 
-RustShot targets 64-bit Windows 10 and Windows 11. Development requires Rust 1.88 or newer and the
+RustShot targets 64-bit Windows 10 and Windows 11. Development requires Rust 1.90 or newer and the
 Visual Studio C++ build tools.
 
 The standard validation suite is:

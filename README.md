@@ -117,7 +117,7 @@ environment are available in the [benchmark report](benchmarks/reports/20260802-
 Requirements:
 
 - 64-bit Windows 10 or Windows 11
-- Rust 1.88 or newer
+- Rust 1.90 or newer
 - Visual Studio Build Tools with the **Desktop development with C++** workload
 
 ```powershell
