@@ -85,6 +85,8 @@ internal Rust library crate.
   tenth of a second, which costs nothing when the clipboard is free.
 - The app manifest now also declares per-monitor DPI awareness the way Windows 10 version 1607
   expects, so captures are in real pixels there too (newer builds already used the newer setting).
+- When a screenshot fails, for example on the lock screen or a secure desktop, the error dialog
+  now includes the Windows reason (such as "Access is denied") instead of only "failed to capture".
 
 ## [1.0.1] - 2026-11-06
 
