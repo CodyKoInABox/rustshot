@@ -42,12 +42,18 @@ const MIN_LETTER_BUTTON_SIZE: i32 = 32;
 /// Overlay background brightness outside the selection, in percent.
 const DIM_BRIGHTNESS: u8 = 42;
 
-const PALETTE: [Color; 6] = [
+const PALETTE: [Color; 12] = [
     Color::rgba(255, 64, 64, 255),
+    Color::rgba(255, 140, 0, 255),
     Color::rgba(255, 196, 0, 255),
     Color::rgba(40, 205, 90, 255),
+    Color::rgba(0, 200, 200, 255),
     Color::rgba(45, 135, 255, 255),
+    Color::rgba(150, 90, 255, 255),
+    Color::rgba(255, 105, 180, 255),
     Color::WHITE,
+    Color::rgba(160, 160, 160, 255),
+    Color::rgba(70, 70, 70, 255),
     Color::BLACK,
 ];
 const STROKE_WIDTHS: [f32; 4] = [2.0, 4.0, 7.0, 11.0];
@@ -98,6 +104,7 @@ pub struct Overlay {
     preferences: EditorPreferences,
     finish_after_selection: bool,
     hovered_button: Option<ToolbarButton>,
+    hovered_item: Option<PopupItem>,
     buffer_state: BufferState,
     /// Set when only a selection-phase pointer move requested the redraw, so
     /// presenting just the changed area is enough.
@@ -153,6 +160,7 @@ impl Overlay {
             preferences,
             finish_after_selection,
             hovered_button: None,
+            hovered_item: None,
             buffer_state: BufferState::Unknown,
             damage_only: false,
         })
@@ -219,6 +227,8 @@ impl Overlay {
                 };
                 let previous_hover = self.hovered_button;
                 self.hovered_button = self.toolbar_button_at(self.cursor);
+                let previous_item = self.hovered_item;
+                self.hovered_item = self.popup_item_at(self.cursor);
                 self.update_pointer_cursor();
                 let interaction_changed = if self.editor.is_some() {
                     self.update_gesture()
@@ -229,7 +239,9 @@ impl Overlay {
                 } else {
                     false
                 };
-                let changed = interaction_changed || previous_hover != self.hovered_button;
+                let changed = interaction_changed
+                    || previous_hover != self.hovered_button
+                    || previous_item != self.hovered_item;
                 if changed {
                     self.damage_only = self.editor.is_none();
                     self.window.request_redraw();
@@ -271,6 +283,18 @@ impl Overlay {
 
         match state {
             ElementState::Pressed => {
+                if self.popup_open() {
+                    if let Some(item) = self.popup_item_at(self.cursor) {
+                        return self.pick_popup_item(item);
+                    }
+                    if self.toolbar_button_at(self.cursor).is_none() {
+                        // A click beside the popup closes it; one on its padding is ignored.
+                        if !self.popup_contains(self.cursor) {
+                            self.close_popup();
+                        }
+                        return OverlayOutcome::None;
+                    }
+                }
                 if let Some(button) = self.toolbar_button_at(self.cursor) {
                     return self.activate_toolbar(button);
                 }
@@ -388,6 +412,7 @@ impl Overlay {
             manipulation_base: None,
             committed_preview: None,
             ui_scale: self.window.scale_factor(),
+            popup: None,
         })
     }
 
@@ -400,6 +425,10 @@ impl Overlay {
             return self.handle_text_key(key, text);
         }
         if matches!(key, Key::Named(NamedKey::Escape)) {
+            if self.popup_open() {
+                self.close_popup();
+                return OverlayOutcome::None;
+            }
             if let Some(editor) = &mut self.editor {
                 match editor.cancel_active_interaction() {
                     Ok(true) => {
@@ -415,6 +444,12 @@ impl Overlay {
 
         if self.editor.is_none() {
             return OverlayOutcome::None;
+        }
+        if !matches!(
+            key,
+            Key::Named(NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::Super)
+        ) {
+            self.close_popup();
         }
 
         if self.modifiers.control_key() {
@@ -474,10 +509,18 @@ impl Overlay {
         } else if character_is(key, "o") {
             return self.export(ExportKind::Print);
         } else if character_is(key, "k") {
-            return match self.choose_custom_color() {
-                Ok(_) => OverlayOutcome::None,
-                Err(error) => OverlayOutcome::Error(error.to_string()),
-            };
+            if self.modifiers.shift_key() {
+                return match self.choose_custom_color() {
+                    Ok(_) => OverlayOutcome::None,
+                    Err(error) => OverlayOutcome::Error(error.to_string()),
+                };
+            }
+            let edit = self
+                .editor
+                .as_mut()
+                .expect("editor checked above")
+                .cycle_color();
+            return self.finish_document_edit(edit);
         } else if matches!(key, Key::Named(NamedKey::Delete)) {
             let edit = self
                 .editor
@@ -638,6 +681,68 @@ impl Overlay {
         }
     }
 
+    fn popup_open(&self) -> bool {
+        self.editor
+            .as_ref()
+            .is_some_and(|editor| editor.popup.is_some())
+    }
+
+    fn popup_layout(&self) -> Option<PopupLayout> {
+        self.editor.as_ref()?.popup_layout(
+            self.source.width(),
+            self.source.height(),
+            self.window.scale_factor(),
+        )
+    }
+
+    fn popup_item_at(&self, point: PixelPoint) -> Option<PopupItem> {
+        self.popup_layout()?.item_at(point)
+    }
+
+    fn popup_contains(&self, point: PixelPoint) -> bool {
+        self.popup_layout()
+            .is_some_and(|layout| layout.contains(point))
+    }
+
+    fn close_popup(&mut self) {
+        if let Some(editor) = &mut self.editor {
+            if editor.popup.take().is_some() {
+                self.hovered_item = None;
+                self.window.request_redraw();
+            }
+        }
+    }
+
+    fn pick_popup_item(&mut self, item: PopupItem) -> OverlayOutcome {
+        self.close_popup();
+        let Some(editor) = &mut self.editor else {
+            return OverlayOutcome::None;
+        };
+        match item {
+            PopupItem::Swatch(index) => {
+                if let Some(color) = PALETTE.get(index) {
+                    editor.color = *color;
+                }
+            }
+            PopupItem::Width(index) => {
+                if index < STROKE_WIDTHS.len() {
+                    editor.width_index = index;
+                }
+            }
+            PopupItem::Custom => {
+                return match self.choose_custom_color() {
+                    Ok(_) => OverlayOutcome::None,
+                    Err(error) => OverlayOutcome::Error(error.to_string()),
+                };
+            }
+        }
+        let edit = match editor.selected {
+            Some(selected) => editor.restyle_selected(selected),
+            None => Ok(true),
+        };
+        self.finish_document_edit(edit)
+    }
+
     fn toolbar_button_at(&self, point: PixelPoint) -> Option<ToolbarButton> {
         let editor = self.editor.as_ref()?;
         editor
@@ -663,6 +768,9 @@ impl Overlay {
         let Some(editor) = &mut self.editor else {
             return OverlayOutcome::None;
         };
+        if !matches!(button, ToolbarButton::Color | ToolbarButton::Width) {
+            editor.popup = None;
+        }
         match button {
             ToolbarButton::Select => editor.tool = Tool::Select,
             ToolbarButton::Pen => editor.tool = Tool::Pen,
@@ -686,21 +794,8 @@ impl Overlay {
                 let edit = editor.redo();
                 return self.finish_document_edit(edit);
             }
-            ToolbarButton::Color => {
-                let index = PALETTE.iter().position(|color| *color == editor.color);
-                editor.color = PALETTE[index.map_or(0, |index| (index + 1) % PALETTE.len())];
-                if let Some(selected) = editor.selected {
-                    let edit = editor.restyle_selected(selected);
-                    return self.finish_document_edit(edit);
-                }
-            }
-            ToolbarButton::Width => {
-                editor.width_index = (editor.width_index + 1) % STROKE_WIDTHS.len();
-                if let Some(selected) = editor.selected {
-                    let edit = editor.restyle_selected(selected);
-                    return self.finish_document_edit(edit);
-                }
-            }
+            ToolbarButton::Color => editor.toggle_popup(PopupKind::Color),
+            ToolbarButton::Width => editor.toggle_popup(PopupKind::Width),
             ToolbarButton::Save | ToolbarButton::Copy | ToolbarButton::Print => {
                 unreachable!("export buttons were handled above")
             }
@@ -763,7 +858,7 @@ impl Overlay {
     }
 
     fn update_pointer_cursor(&self) {
-        let icon = if self.hovered_button.is_some() {
+        let icon = if self.hovered_button.is_some() || self.hovered_item.is_some() {
             CursorIcon::Pointer
         } else {
             self.editor
@@ -869,7 +964,11 @@ impl Overlay {
             );
             let scale = self.window.scale_factor();
             draw_shortcut_hints(&mut buffer, width, height, scale, layout.background());
-            if let Some(button) = self.hovered_button {
+            if let Some(popup) = editor.popup_layout(width, height, scale) {
+                draw_popup(&mut buffer, width, height, editor, popup, self.hovered_item);
+            }
+            let tooltip_button = self.hovered_button.filter(|_| editor.popup.is_none());
+            if let Some(button) = tooltip_button {
                 draw_tooltip(
                     &mut buffer,
                     width,
@@ -932,9 +1031,36 @@ struct Editor {
     committed_preview: Option<Frame>,
     /// Display scale factor (1.0 = 96 DPI) for handle sizes and hit areas.
     ui_scale: f64,
+    /// The color or width popup currently open above the toolbar, if any.
+    popup: Option<PopupKind>,
 }
 
 impl Editor {
+    fn popup_layout(&self, width: u32, height: u32, scale: f64) -> Option<PopupLayout> {
+        let kind = self.popup?;
+        Some(PopupLayout::new(
+            kind,
+            self.toolbar_layout(width, height, scale),
+            width,
+            height,
+            scale,
+        ))
+    }
+
+    fn toggle_popup(&mut self, kind: PopupKind) {
+        self.popup = (self.popup != Some(kind)).then_some(kind);
+    }
+
+    /// Selects the next preset color, restyling the selected object if any.
+    fn cycle_color(&mut self) -> Result<bool> {
+        let index = PALETTE.iter().position(|color| *color == self.color);
+        self.color = PALETTE[index.map_or(0, |index| (index + 1) % PALETTE.len())];
+        match self.selected {
+            Some(selected) => self.restyle_selected(selected),
+            None => Ok(true),
+        }
+    }
+
     fn handle_radius(&self) -> i32 {
         scaled_ui_size(HANDLE_RADIUS, self.ui_scale)
     }
@@ -1852,7 +1978,7 @@ impl ToolbarButton {
             Self::Eyedropper => "Eyedropper (I)",
             Self::Undo => "Undo (Ctrl+Z)",
             Self::Redo => "Redo (Ctrl+Y)",
-            Self::Color => "Color: click cycles, right-click custom (K)",
+            Self::Color => "Color (K cycles, Shift+K custom)",
             Self::Width => "Stroke width / text size",
             Self::Save => "Save As (S)",
             Self::Copy => "Copy (C or Enter)",
@@ -1943,6 +2069,317 @@ impl ToolbarLayout {
         let index = usize::try_from(row * self.columns + column).ok()?;
         ToolbarButton::ALL.get(index).copied()
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PopupKind {
+    Color,
+    Width,
+}
+
+impl PopupKind {
+    const fn button(self) -> ToolbarButton {
+        match self {
+            Self::Color => ToolbarButton::Color,
+            Self::Width => ToolbarButton::Width,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PopupItem {
+    Swatch(usize),
+    Custom,
+    Width(usize),
+}
+
+const SWATCH_COLUMNS: usize = 6;
+
+/// Geometry of the color or width popup, in screen pixels.
+#[derive(Clone, Copy, Debug)]
+struct PopupLayout {
+    kind: PopupKind,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    cell: i32,
+    gap: i32,
+    padding: i32,
+}
+
+type PixelBox = (i32, i32, i32, i32);
+
+impl PopupLayout {
+    /// Anchors the popup under its toolbar button, on the side of the toolbar
+    /// with room: below it first, above it otherwise.
+    fn new(
+        kind: PopupKind,
+        toolbar: ToolbarLayout,
+        screen_width: u32,
+        screen_height: u32,
+        scale: f64,
+    ) -> Self {
+        let cell = scaled_ui_size(26, scale);
+        let gap = scaled_ui_size(4, scale);
+        let padding = scaled_ui_size(6, scale);
+        let columns = i32::try_from(SWATCH_COLUMNS).unwrap_or(6);
+        let (width, height) = match kind {
+            PopupKind::Color => (
+                columns * cell + (columns - 1) * gap + padding * 2,
+                3 * cell + 2 * gap + padding * 2,
+            ),
+            PopupKind::Width => {
+                let rows = i32::try_from(STROKE_WIDTHS.len()).unwrap_or(4);
+                (
+                    scaled_ui_size(104, scale) + padding * 2,
+                    rows * cell + (rows - 1) * gap + padding * 2,
+                )
+            }
+        };
+        let screen_width = i32::try_from(screen_width).unwrap_or(i32::MAX);
+        let screen_height = i32::try_from(screen_height).unwrap_or(i32::MAX);
+        let index = ToolbarButton::ALL
+            .iter()
+            .position(|button| *button == kind.button())
+            .and_then(|index| i32::try_from(index).ok())
+            .unwrap_or_default();
+        let button_x = toolbar.x + (index % toolbar.columns) * toolbar.button_size;
+        let x = button_x.clamp(0, (screen_width - width).max(0));
+        let (_, toolbar_y, _, toolbar_height) = toolbar.background();
+        let spacing = scaled_ui_size(6, scale);
+        let below = toolbar_y + toolbar_height + spacing;
+        let y = if below + height <= screen_height {
+            below
+        } else {
+            (toolbar_y - spacing - height).max(0)
+        };
+        Self {
+            kind,
+            x,
+            y,
+            width,
+            height,
+            cell,
+            gap,
+            padding,
+        }
+    }
+
+    fn contains(self, point: PixelPoint) -> bool {
+        point.x >= self.x
+            && point.y >= self.y
+            && point.x < self.x + self.width
+            && point.y < self.y + self.height
+    }
+
+    fn items(self) -> impl Iterator<Item = PopupItem> {
+        let (swatches, custom, widths) = match self.kind {
+            PopupKind::Color => (PALETTE.len(), 1, 0),
+            PopupKind::Width => (0, 0, STROKE_WIDTHS.len()),
+        };
+        (0..swatches)
+            .map(PopupItem::Swatch)
+            .chain((0..custom).map(|_| PopupItem::Custom))
+            .chain((0..widths).map(PopupItem::Width))
+    }
+
+    fn item_box(self, item: PopupItem) -> PixelBox {
+        let step = self.cell + self.gap;
+        let left = self.x + self.padding;
+        let top = self.y + self.padding;
+        let columns = i32::try_from(SWATCH_COLUMNS).unwrap_or(6);
+        match item {
+            PopupItem::Swatch(index) => {
+                let index = i32::try_from(index).unwrap_or_default();
+                (
+                    left + (index % columns) * step,
+                    top + (index / columns) * step,
+                    self.cell,
+                    self.cell,
+                )
+            }
+            // The footer row: a read-only current-color bar, then the custom button.
+            PopupItem::Custom => (
+                left + 4 * step,
+                top + 2 * step,
+                2 * self.cell + self.gap,
+                self.cell,
+            ),
+            PopupItem::Width(index) => (
+                left,
+                top + i32::try_from(index).unwrap_or_default() * step,
+                self.width - self.padding * 2,
+                self.cell,
+            ),
+        }
+    }
+
+    /// The read-only bar showing the current color in the color popup's footer.
+    fn current_color_box(self) -> PixelBox {
+        let step = self.cell + self.gap;
+        (
+            self.x + self.padding,
+            self.y + self.padding + 2 * step,
+            4 * self.cell + 3 * self.gap,
+            self.cell,
+        )
+    }
+
+    fn item_at(self, point: PixelPoint) -> Option<PopupItem> {
+        self.items().find(|item| {
+            let (x, y, width, height) = self.item_box(*item);
+            point.x >= x && point.y >= y && point.x < x + width && point.y < y + height
+        })
+    }
+}
+
+fn rgb_value(color: Color) -> u32 {
+    (u32::from(color.red()) << 16) | (u32::from(color.green()) << 8) | u32::from(color.blue())
+}
+
+fn draw_popup(
+    buffer: &mut [u32],
+    width: u32,
+    height: u32,
+    editor: &Editor,
+    layout: PopupLayout,
+    hovered: Option<PopupItem>,
+) {
+    fill_rect(
+        buffer,
+        width,
+        height,
+        layout.x,
+        layout.y,
+        layout.width,
+        layout.height,
+        0x00_171a22,
+    );
+    draw_rect(
+        buffer,
+        width,
+        height,
+        layout.x,
+        layout.y,
+        layout.width - 1,
+        layout.height - 1,
+        0x00_5d6578,
+        1,
+    );
+    let ring = (layout.cell / 12).max(1);
+    if layout.kind == PopupKind::Color {
+        let (x, y, w, h) = layout.current_color_box();
+        fill_rect(buffer, width, height, x, y, w, h, rgb_value(editor.color));
+        draw_rect(buffer, width, height, x, y, w - 1, h - 1, 0x00_8f98ad, 1);
+    }
+    for item in layout.items() {
+        let (x, y, w, h) = layout.item_box(item);
+        let hover = hovered == Some(item);
+        match item {
+            PopupItem::Swatch(index) => {
+                let color = PALETTE[index];
+                fill_rect(buffer, width, height, x, y, w, h, rgb_value(color));
+                let chosen = color == editor.color;
+                let (border, thickness) = match (chosen, hover) {
+                    (true, _) => (0x00_ffffff, ring + 1),
+                    (false, true) => (0x00_ffffff, ring),
+                    (false, false) => (0x00_59617a, 1),
+                };
+                draw_rect(buffer, width, height, x, y, w - 1, h - 1, border, thickness);
+            }
+            PopupItem::Custom => {
+                let background = if hover { 0x00_3a4050 } else { 0x00_242833 };
+                fill_rect(buffer, width, height, x, y, w, h, background);
+                let dot = (h / 9).max(2);
+                for offset in [-1, 0, 1] {
+                    fill_rect(
+                        buffer,
+                        width,
+                        height,
+                        x + w / 2 + offset * (dot * 2 + 1) - dot / 2,
+                        y + h / 2 - dot / 2,
+                        dot,
+                        dot,
+                        0x00ffffff,
+                    );
+                }
+            }
+            PopupItem::Width(index) => {
+                let background = if editor.width_index == index {
+                    0x00_2d74da
+                } else if hover {
+                    0x00_3a4050
+                } else {
+                    0x00_242833
+                };
+                fill_rect(buffer, width, height, x, y, w, h, background);
+                draw_width_sample(buffer, width, height, editor, index, (x, y, w, h));
+            }
+        }
+    }
+}
+
+/// One row of the width popup: the number, plus a sample stroke for drawing tools.
+fn draw_width_sample(
+    buffer: &mut [u32],
+    width: u32,
+    height: u32,
+    editor: &Editor,
+    index: usize,
+    (x, y, w, h): PixelBox,
+) {
+    let text_tool = matches!(editor.tool, Tool::Text | Tool::Callout);
+    let value = if text_tool {
+        TEXT_SIZES[index]
+    } else {
+        STROKE_WIDTHS[index]
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    let label = value.round() as u32;
+    let mut storage = [0_u8; 24];
+    let text = {
+        use std::io::Write as _;
+        let mut cursor = &mut storage[..];
+        let _ = write!(cursor, "{label}");
+        let used = 24 - cursor.len();
+        std::str::from_utf8(&storage[..used]).unwrap_or_default()
+    };
+    let glyph = (h / 14).clamp(1, 3);
+    let inset = h / 4;
+    draw_text(
+        buffer,
+        width,
+        height,
+        x + inset,
+        y + (h - 7 * glyph) / 2,
+        text,
+        0x00ffffff,
+        glyph,
+    );
+    if text_tool {
+        return;
+    }
+    let factor = if editor.tool == Tool::Highlighter {
+        3.5
+    } else {
+        1.0
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    let thickness = ((value * factor).round() as i32).clamp(1, (h - inset).max(1));
+    let line_x = x + w * 2 / 5;
+    let line_y = y + h / 2;
+    draw_line(
+        buffer,
+        width,
+        height,
+        line_x,
+        line_y,
+        x + w - inset,
+        line_y,
+        0x00ffffff,
+        thickness,
+    );
 }
 
 fn sanitized_scale(scale_factor: f64) -> f64 {
@@ -3710,6 +4147,7 @@ mod tests {
             manipulation_base: None,
             committed_preview: None,
             ui_scale: 1.0,
+            popup: None,
         }
     }
 
@@ -3916,6 +4354,126 @@ mod tests {
         let mut small = vec![0_u32; 48 * 48];
         draw_corner_letter(&mut small, 48, 48, 'P', 4, 4, 24, 0xffffff);
         assert!(small.iter().all(|pixel| *pixel == 0));
+    }
+
+    #[test]
+    fn popups_stay_on_screen_and_every_item_is_reachable() {
+        let selection = PixelRect {
+            x: 100,
+            y: 100,
+            width: 400,
+            height: 300,
+        };
+        for (scale, screen) in [(1.0, (1280, 800)), (1.5, (1280, 800)), (2.0, (3840, 2160))] {
+            let toolbar = ToolbarLayout::for_selection(selection, screen.0, screen.1, scale);
+            for kind in [PopupKind::Color, PopupKind::Width] {
+                let layout = PopupLayout::new(kind, toolbar, screen.0, screen.1, scale);
+                assert!(layout.x >= 0 && layout.y >= 0, "{kind:?} at {scale}");
+                assert!(layout.x + layout.width <= i32::try_from(screen.0).unwrap());
+                assert!(layout.y + layout.height <= i32::try_from(screen.1).unwrap());
+                for item in layout.items() {
+                    let (x, y, w, h) = layout.item_box(item);
+                    let center = PixelPoint {
+                        x: x + w / 2,
+                        y: y + h / 2,
+                    };
+                    assert_eq!(layout.item_at(center), Some(item));
+                    assert!(layout.contains(center));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn popup_opens_on_the_side_of_the_toolbar_with_room() {
+        let bottom = PixelRect {
+            x: 100,
+            y: 500,
+            width: 300,
+            height: 280,
+        };
+        let toolbar = ToolbarLayout::for_selection(bottom, 1280, 800, 1.0);
+        let layout = PopupLayout::new(PopupKind::Color, toolbar, 1280, 800, 1.0);
+        let (_, toolbar_y, _, _) = toolbar.background();
+        assert!(
+            layout.y + layout.height <= toolbar_y,
+            "no room below, so above"
+        );
+        let top = PixelRect {
+            y: 20,
+            height: 100,
+            ..bottom
+        };
+        let toolbar = ToolbarLayout::for_selection(top, 1280, 800, 1.0);
+        let layout = PopupLayout::new(PopupKind::Width, toolbar, 1280, 800, 1.0);
+        let (_, toolbar_y, _, toolbar_height) = toolbar.background();
+        assert!(layout.y >= toolbar_y + toolbar_height);
+    }
+
+    #[test]
+    fn color_popup_has_a_swatch_per_preset_plus_custom() {
+        let toolbar = ToolbarLayout::for_selection(
+            PixelRect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            },
+            1280,
+            800,
+            1.0,
+        );
+        let layout = PopupLayout::new(PopupKind::Color, toolbar, 1280, 800, 1.0);
+        assert_eq!(layout.items().count(), PALETTE.len() + 1);
+        let width = PopupLayout::new(PopupKind::Width, toolbar, 1280, 800, 1.0);
+        assert_eq!(width.items().count(), STROKE_WIDTHS.len());
+        assert!((8..=12).contains(&PALETTE.len()));
+    }
+
+    #[test]
+    fn cycling_colors_walks_the_palette_and_wraps() {
+        let mut editor = test_editor();
+        editor.color = PALETTE[PALETTE.len() - 1];
+        assert!(editor.cycle_color().expect("cycle"));
+        assert_eq!(editor.color, PALETTE[0]);
+        assert!(editor.cycle_color().expect("cycle"));
+        assert_eq!(editor.color, PALETTE[1]);
+        editor.color = Color::rgba(1, 2, 3, 255);
+        assert!(editor.cycle_color().expect("cycle from a custom color"));
+        assert_eq!(editor.color, PALETTE[0]);
+    }
+
+    #[test]
+    fn popup_toggles_per_kind() {
+        let mut editor = test_editor();
+        editor.toggle_popup(PopupKind::Color);
+        assert_eq!(editor.popup, Some(PopupKind::Color));
+        editor.toggle_popup(PopupKind::Width);
+        assert_eq!(editor.popup, Some(PopupKind::Width));
+        editor.toggle_popup(PopupKind::Width);
+        assert_eq!(editor.popup, None);
+    }
+
+    #[test]
+    fn popups_draw_without_panicking_at_the_screen_edge() {
+        let editor = test_editor();
+        let toolbar = ToolbarLayout::for_selection(
+            PixelRect {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 8,
+            },
+            64,
+            48,
+            1.0,
+        );
+        for kind in [PopupKind::Color, PopupKind::Width] {
+            let layout = PopupLayout::new(kind, toolbar, 64, 48, 1.0);
+            let mut buffer = vec![0_u32; 64 * 48];
+            draw_popup(&mut buffer, 64, 48, &editor, layout, None);
+            assert!(buffer.iter().any(|pixel| *pixel != 0));
+        }
     }
 
     #[test]
