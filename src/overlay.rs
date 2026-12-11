@@ -37,7 +37,7 @@ const HANDLE_RADIUS: i32 = 5;
 const HANDLE_HIT_RADIUS: f32 = 9.0;
 const TOOLBAR_PADDING: i32 = 4;
 const TOOLBAR_GAP: i32 = 8;
-const TOOLBAR_BUTTONS: usize = 21;
+const TOOLBAR_BUTTONS: usize = 22;
 const TOOLBAR_COLUMNS: usize = 11;
 const DEFAULT_BUTTON_SIZE: i32 = 38;
 const MIN_BUTTON_SIZE: i32 = 24;
@@ -79,6 +79,8 @@ pub enum OverlayOutcome {
     Save(Frame),
     Copy(Frame),
     Print(Frame),
+    /// Pin the image to the screen and close the editor.
+    Pin(Frame),
     Error(String),
 }
 
@@ -624,6 +626,8 @@ impl Overlay {
             return self.export(ExportKind::Copy);
         } else if character_is(key, "o") {
             return self.export(ExportKind::Print);
+        } else if character_is(key, "f") {
+            return self.export(ExportKind::Pin);
         } else if character_is(key, "k") {
             if self.modifiers.shift_key() {
                 return match self.choose_custom_color() {
@@ -892,6 +896,7 @@ impl Overlay {
             ToolbarButton::Save => Some(ExportKind::Save),
             ToolbarButton::Copy => Some(ExportKind::Copy),
             ToolbarButton::Print => Some(ExportKind::Print),
+            ToolbarButton::Pin => Some(ExportKind::Pin),
             _ => None,
         };
         if let Some(export) = export {
@@ -929,7 +934,10 @@ impl Overlay {
             }
             ToolbarButton::Color => editor.toggle_popup(PopupKind::Color),
             ToolbarButton::Width => editor.toggle_popup(PopupKind::Width),
-            ToolbarButton::Save | ToolbarButton::Copy | ToolbarButton::Print => {
+            ToolbarButton::Save
+            | ToolbarButton::Copy
+            | ToolbarButton::Print
+            | ToolbarButton::Pin => {
                 unreachable!("export buttons were handled above")
             }
         }
@@ -987,6 +995,7 @@ impl Overlay {
             ExportKind::Save => OverlayOutcome::Save(frame),
             ExportKind::Copy => OverlayOutcome::Copy(frame),
             ExportKind::Print => OverlayOutcome::Print(frame),
+            ExportKind::Pin => OverlayOutcome::Pin(frame),
         }
     }
 
@@ -2193,6 +2202,7 @@ enum ExportKind {
     Save,
     Copy,
     Print,
+    Pin,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2218,6 +2228,7 @@ enum ToolbarButton {
     Save,
     Copy,
     Print,
+    Pin,
 }
 
 impl ToolbarButton {
@@ -2243,6 +2254,7 @@ impl ToolbarButton {
         Self::Save,
         Self::Copy,
         Self::Print,
+        Self::Pin,
     ];
 
     const fn tool(self) -> Option<Tool> {
@@ -2272,6 +2284,7 @@ impl ToolbarButton {
             Self::Save => Some('S'),
             Self::Copy => Some('C'),
             Self::Print => Some('O'),
+            Self::Pin => Some('F'),
             _ => self
                 .tool()
                 .and_then(|tool| tool.shortcut().chars().next())
@@ -2307,6 +2320,7 @@ impl ToolbarButton {
             Self::Save => "Save As (S)",
             Self::Copy => "Copy (C or Enter)",
             Self::Print => "Print (O)",
+            Self::Pin => "Pin to screen (F)",
         }
     }
 }
@@ -3437,6 +3451,10 @@ fn draw_toolbar_icon(
             icon.rect(4, 9, 20, 17);
             icon.rect(7, 15, 17, 21);
             icon.dot(17, 12, 1, 0x00ffffff);
+        }
+        ToolbarButton::Pin => {
+            icon.polyline(&[(8, 3), (16, 3), (15, 9), (19, 13), (5, 13), (9, 9), (8, 3)]);
+            icon.line(12, 13, 12, 21);
         }
     }
 }
@@ -4630,6 +4648,7 @@ fn glyph(character: char) -> [u8; 7] {
         'C' => [0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e],
         'D' => [0x1e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1e],
         'E' => [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f],
+        'F' => [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x10],
         'G' => [0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f],
         'H' => [0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
         'I' => [0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e],
@@ -4845,6 +4864,18 @@ mod tests {
             y + height <= 1080 && y > 900,
             "otherwise it stays at the bottom"
         );
+    }
+
+    #[test]
+    fn no_two_toolbar_buttons_share_a_shortcut_letter() {
+        let mut seen = std::collections::HashSet::new();
+        for button in ToolbarButton::ALL {
+            if let Some(letter) = button.shortcut_letter() {
+                assert!(seen.insert(letter), "{letter} is used twice");
+            }
+        }
+        assert_eq!(ToolbarButton::Pin.shortcut_letter(), Some('F'));
+        assert_eq!(ToolbarButton::Pin.tooltip(), "Pin to screen (F)");
     }
 
     #[test]
