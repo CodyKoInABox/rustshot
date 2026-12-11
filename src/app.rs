@@ -13,13 +13,13 @@ use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, Messag
 use rustshot::{
     config::{config_path, Config, ConfigError, MonitorScope, TrayLeftClick},
     encode::{encode_and_save_atomic, encode_and_save_replace_atomic, EncodeOptions, OutputFormat},
-    frame::Frame,
+    frame::{Frame, PhysicalRect},
     menu_icons::MenuIcon,
     platform::windows::{
         autostart,
         balloon::{self, BalloonKind},
         capture::{
-            capture_monitor_at_with_cursor, capture_virtual_desktop_with_cursor,
+            capture_monitor_at_with_cursor, capture_region, capture_virtual_desktop_with_cursor,
             current_cursor_position,
         },
         clipboard::{copy_to_clipboard, CopyOptions},
@@ -49,6 +49,7 @@ use crate::{
 
 const MENU_CAPTURE_REGION: &str = "capture-region";
 const MENU_CAPTURE_FULLSCREEN: &str = "capture-fullscreen";
+const MENU_REPEAT_REGION: &str = "repeat-region";
 const MENU_OPEN_SCREENSHOTS: &str = "open-screenshots";
 const MENU_OPEN_SETTINGS: &str = "open-settings";
 const MENU_DIAGNOSTICS: &str = "diagnostics";
@@ -65,6 +66,7 @@ const MENU_AUTO_SAVE: &str = "auto-save";
 /// these flags, which the event loop keeps current.
 static MENU_BUSY: AtomicBool = AtomicBool::new(false);
 static MENU_SETTINGS_OPEN: AtomicBool = AtomicBool::new(false);
+static MENU_HAS_REGION: AtomicBool = AtomicBool::new(false);
 static MENU_AUTO_COPY_ON: AtomicBool = AtomicBool::new(false);
 static MENU_AUTO_SAVE_ON: AtomicBool = AtomicBool::new(false);
 static MENU_ON_LEFT_CLICK: AtomicBool = AtomicBool::new(false);
@@ -73,6 +75,7 @@ static MENU_ON_LEFT_CLICK: AtomicBool = AtomicBool::new(false);
 struct TrayMenuItems {
     region: IconMenuItem,
     fullscreen: IconMenuItem,
+    repeat: IconMenuItem,
     settings: IconMenuItem,
     auto_copy: CheckMenuItem,
     auto_save: CheckMenuItem,
@@ -115,6 +118,10 @@ fn refresh_tray_menu() {
                 .auto_save
                 .set_checked(MENU_AUTO_SAVE_ON.load(Ordering::Relaxed));
             items.settings.set_enabled(!busy);
+            // Nothing to repeat until a region has been selected in this session.
+            items
+                .repeat
+                .set_enabled(!busy && !settings_open && MENU_HAS_REGION.load(Ordering::Relaxed));
             items.quit.set_enabled(!busy && !settings_open);
             // Quick toggles would be overwritten by an open Settings window.
             items.auto_copy.set_enabled(!settings_open);
@@ -141,15 +148,27 @@ fn tray_tooltip(config: &Config) -> String {
         TrayLeftClick::FullScreen => "Click: capture the full screen",
         TrayLeftClick::Menu => "Click: open the menu",
     };
-    format!(
+    let mut tooltip = format!(
         "RustShot\n{click}\nRegion: {}\nFull screen: {}",
         config.region_shortcut.display_label(),
         config.fullscreen_shortcut.display_label()
-    )
+    );
+    if let Some(repeat) = &config.repeat_region_shortcut {
+        tooltip.push_str(&format!("\nRepeat: {}", repeat.display_label()));
+    }
+    tooltip
 }
 
 fn menu_label(name: &str, shortcut: &rustshot::config::Shortcut) -> String {
     format!("{name}\t{}", shortcut.display_label())
+}
+
+/// Label for the Repeat last region item, which only shows a shortcut when one is set.
+fn repeat_menu_label(shortcut: Option<&rustshot::config::Shortcut>) -> String {
+    match shortcut {
+        Some(shortcut) => menu_label("Repeat &last region", shortcut),
+        None => "Repeat &last region".to_owned(),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -173,6 +192,10 @@ enum AppEvent {
         result: Result<Frame, String>,
         /// Windows the region overlay can snap to; empty unless snapping is on.
         snap: SnapTargets,
+    },
+    /// A repeat of the last region finished capturing.
+    RepeatFinished {
+        result: Result<Frame, String>,
     },
     SaveFinished {
         origin: SaveOrigin,
@@ -334,6 +357,9 @@ struct RustshotApp {
     next_settings_session_id: u64,
     open_settings_on_start: bool,
     busy: bool,
+    /// The region of the most recent selection, kept in memory only: a stale rectangle from a
+    /// previous session could point at monitors that are no longer there.
+    last_region: Option<PhysicalRect>,
 }
 
 impl RustshotApp {
@@ -354,6 +380,7 @@ impl RustshotApp {
             next_settings_session_id: 1,
             open_settings_on_start,
             busy: false,
+            last_region: None,
         }
     }
 
@@ -448,6 +475,7 @@ impl RustshotApp {
     fn mirror_menu_state(&self) {
         MENU_BUSY.store(self.busy || self.overlay.is_some(), Ordering::Relaxed);
         MENU_SETTINGS_OPEN.store(self.settings_window.is_some(), Ordering::Relaxed);
+        MENU_HAS_REGION.store(self.last_region.is_some(), Ordering::Relaxed);
         MENU_AUTO_COPY_ON.store(self.config.region_auto_copy, Ordering::Relaxed);
         MENU_AUTO_SAVE_ON.store(self.config.region_autosave, Ordering::Relaxed);
         MENU_ON_LEFT_CLICK.store(
@@ -471,6 +499,9 @@ impl RustshotApp {
                 items.fullscreen.set_text(menu_label(
                     "Capture &full screen",
                     &self.config.fullscreen_shortcut,
+                ));
+                items.repeat.set_text(repeat_menu_label(
+                    self.config.repeat_region_shortcut.as_ref(),
                 ));
             }
         });
@@ -550,6 +581,75 @@ impl RustshotApp {
             };
             let _ = proxy.send_event(AppEvent::CaptureFinished { kind, result, snap });
         });
+    }
+
+    /// Captures the last selected region again, with no overlay, and applies the region
+    /// workflow: copy and/or autosave per the settings, copying when neither is on.
+    fn start_repeat_capture(&mut self) {
+        if self.busy || self.overlay.is_some() || self.settings_window.is_some() {
+            return;
+        }
+        let Some(region) = self.last_region else {
+            self.notify(
+                "Nothing to repeat yet",
+                "Capture a region first; this shortcut then captures the same area again.",
+            );
+            return;
+        };
+        self.busy = true;
+        self.mirror_menu_state();
+        let include_cursor = self.config.include_cursor;
+        let proxy = self.proxy.clone();
+        thread::spawn(move || {
+            let result =
+                capture_region(region, include_cursor).map_err(|error| format!("{error:#}"));
+            let _ = proxy.send_event(AppEvent::RepeatFinished { result });
+        });
+    }
+
+    fn handle_repeat_finished(&mut self, result: Result<Frame, String>) {
+        let frame = match result {
+            Ok(frame) => frame,
+            Err(error) => {
+                self.busy = false;
+                self.mirror_menu_state();
+                show_error("Could not repeat the last region", &error);
+                return;
+            }
+        };
+        let save = self.config.region_autosave;
+        let copy = self.config.region_auto_copy || !save;
+        if copy {
+            if let Err(error) = copy_to_clipboard(&frame, self.copy_options()) {
+                self.busy = false;
+                self.mirror_menu_state();
+                show_error("Could not copy screenshot", &error.to_string());
+                return;
+            }
+        }
+        if save {
+            let destination = next_autosave_path(&self.config);
+            self.spawn_save(frame, destination, SaveOrigin::Autosave, false);
+        } else {
+            self.busy = false;
+        }
+        self.mirror_menu_state();
+    }
+
+    /// A tray balloon when possible, otherwise a message box.
+    fn notify(&self, title: &str, text: &str) {
+        let shown = self
+            .tray_window()
+            .is_some_and(|window| balloon::show(window, title, text, BalloonKind::Info));
+        if !shown {
+            show_error(title, text);
+        }
+    }
+
+    /// Remembers what the user just selected so the repeat shortcut can capture it again.
+    fn remember_region(&mut self, frame: &Frame) {
+        self.last_region = Some(frame.bounds());
+        self.mirror_menu_state();
     }
 
     fn handle_capture_finished(
@@ -706,12 +806,15 @@ impl RustshotApp {
                 self.busy = false;
             }
             OverlayOutcome::Finish(frame) => {
+                self.remember_region(&frame);
                 self.finish_region_automatically(frame);
             }
             OverlayOutcome::Save(frame) => {
+                self.remember_region(&frame);
                 self.save_as(frame);
             }
             OverlayOutcome::Copy(frame) => {
+                self.remember_region(&frame);
                 self.set_overlay_visible(false);
                 match copy_to_clipboard(&frame, self.copy_options()) {
                     Ok(()) => {
@@ -726,6 +829,7 @@ impl RustshotApp {
                 }
             }
             OverlayOutcome::Print(frame) => {
+                self.remember_region(&frame);
                 self.set_overlay_visible(false);
                 self.spawn_print(frame);
             }
@@ -785,6 +889,7 @@ impl RustshotApp {
         match event.id.as_ref() {
             MENU_CAPTURE_REGION => self.start_capture(CaptureKind::Region),
             MENU_CAPTURE_FULLSCREEN => self.start_capture(CaptureKind::Fullscreen),
+            MENU_REPEAT_REGION => self.start_repeat_capture(),
             MENU_OPEN_SCREENSHOTS => {
                 if let Err(error) = open_path(&self.config.autosave_directory) {
                     show_error("Could not open screenshot folder", &error.to_string());
@@ -1027,10 +1132,13 @@ impl ApplicationHandler<AppEvent> for RustshotApp {
                 let registered = self.hotkeys.as_ref().filter(|hotkeys| hotkeys.registered);
                 let fullscreen_id = registered.map(|hotkeys| hotkeys.fullscreen.id());
                 let region_id = registered.map(|hotkeys| hotkeys.region.id());
+                let repeat_id = registered.and_then(|hotkeys| hotkeys.repeat.map(|key| key.id()));
                 if Some(event.id) == fullscreen_id {
                     self.start_capture(CaptureKind::Fullscreen);
                 } else if Some(event.id) == region_id {
                     self.start_capture(CaptureKind::Region);
+                } else if Some(event.id) == repeat_id {
+                    self.start_repeat_capture();
                 }
             }
             AppEvent::HotKey(_) => {}
@@ -1048,6 +1156,7 @@ impl ApplicationHandler<AppEvent> for RustshotApp {
             AppEvent::CaptureFinished { kind, result, snap } => {
                 self.handle_capture_finished(event_loop, kind, result, snap);
             }
+            AppEvent::RepeatFinished { result } => self.handle_repeat_finished(result),
             AppEvent::SaveFinished { origin, result } => match (origin, result) {
                 (SaveOrigin::Autosave, Ok(_)) => self.busy = false,
                 (SaveOrigin::Autosave, Err(error)) => {
@@ -1142,50 +1251,44 @@ struct RegisteredHotkeys {
     manager: GlobalHotKeyManager,
     fullscreen: HotKey,
     region: HotKey,
+    /// Optional shortcut that captures the last region again.
+    repeat: Option<HotKey>,
     registered: bool,
 }
 
 impl RegisteredHotkeys {
     fn new(config: &Config) -> Result<Self> {
         let manager = GlobalHotKeyManager::new().context("could not initialize global hotkeys")?;
-        let fullscreen = config
-            .fullscreen_shortcut
-            .as_hotkey()
-            .context("invalid full-screen shortcut")?;
-        let region = config
-            .region_shortcut
-            .as_hotkey()
-            .context("invalid region shortcut")?;
+        let (fullscreen, region, repeat) = parse_hotkeys(config)?;
         manager
-            .register_all(&[fullscreen, region])
+            .register_all(&hotkey_list(fullscreen, region, repeat))
             .with_context(|| {
                 format!(
-                    "Windows rejected `{}` or `{}` because another application may already use it",
-                    config.fullscreen_shortcut, config.region_shortcut
+                    "Windows rejected one of the shortcuts ({}) because another application may already use it",
+                    shortcut_summary(config)
                 )
             })?;
         Ok(Self {
             manager,
             fullscreen,
             region,
+            repeat,
             registered: true,
         })
     }
 
     fn replace(&mut self, config: &Config) -> Result<()> {
-        let fullscreen = config
-            .fullscreen_shortcut
-            .as_hotkey()
-            .context("invalid full-screen shortcut")?;
-        let region = config
-            .region_shortcut
-            .as_hotkey()
-            .context("invalid region shortcut")?;
-        if self.registered && fullscreen == self.fullscreen && region == self.region {
+        let (fullscreen, region, repeat) = parse_hotkeys(config)?;
+        if self.registered
+            && fullscreen == self.fullscreen
+            && region == self.region
+            && repeat == self.repeat
+        {
             return Ok(());
         }
 
-        let previous = [self.fullscreen, self.region];
+        let previous = hotkey_list(self.fullscreen, self.region, self.repeat);
+        let replacement = hotkey_list(fullscreen, region, repeat);
         let replacement_manager =
             GlobalHotKeyManager::new().context("could not reinitialize global hotkeys")?;
         let previous_manager = std::mem::replace(&mut self.manager, replacement_manager);
@@ -1194,19 +1297,16 @@ impl RegisteredHotkeys {
         drop(previous_manager);
         self.registered = false;
 
-        if let Err(error) = self.manager.register_all(&[fullscreen, region]) {
-            // `register_all` can fail after registering its first item. Best
+        if let Err(error) = self.manager.register_all(&replacement) {
+            // register_all can fail after registering its first item. Best
             // effort cleanup prevents that partial replacement from lingering.
-            let _ = self.manager.unregister_all(&[fullscreen, region]);
+            let _ = self.manager.unregister_all(&replacement);
             let rollback = self.manager.register_all(&previous);
             return match rollback {
                 Ok(()) => {
                     self.registered = true;
                     Err(error).with_context(|| {
-                        format!(
-                            "Windows rejected `{}` or `{}`",
-                            config.fullscreen_shortcut, config.region_shortcut
-                        )
+                        format!("Windows rejected one of the shortcuts ({})", shortcut_summary(config))
                     })
                 }
                 Err(rollback_error) => Err(anyhow::anyhow!(
@@ -1217,9 +1317,44 @@ impl RegisteredHotkeys {
 
         self.fullscreen = fullscreen;
         self.region = region;
+        self.repeat = repeat;
         self.registered = true;
         Ok(())
     }
+}
+
+type ParsedHotkeys = (HotKey, HotKey, Option<HotKey>);
+
+fn parse_hotkeys(config: &Config) -> Result<ParsedHotkeys> {
+    let fullscreen = config
+        .fullscreen_shortcut
+        .as_hotkey()
+        .context("invalid full-screen shortcut")?;
+    let region = config
+        .region_shortcut
+        .as_hotkey()
+        .context("invalid region shortcut")?;
+    let repeat = config
+        .repeat_region_shortcut
+        .as_ref()
+        .map(|shortcut| shortcut.as_hotkey())
+        .transpose()
+        .context("invalid repeat-region shortcut")?;
+    Ok((fullscreen, region, repeat))
+}
+
+fn hotkey_list(fullscreen: HotKey, region: HotKey, repeat: Option<HotKey>) -> Vec<HotKey> {
+    let mut keys = vec![fullscreen, region];
+    keys.extend(repeat);
+    keys
+}
+
+fn shortcut_summary(config: &Config) -> String {
+    let mut summary = format!("{}, {}", config.fullscreen_shortcut, config.region_shortcut);
+    if let Some(repeat) = &config.repeat_region_shortcut {
+        summary.push_str(&format!(", {repeat}"));
+    }
+    summary
 }
 
 fn build_tray_icon(config: &Config) -> Result<TrayIcon> {
@@ -1236,6 +1371,13 @@ fn build_tray_icon(config: &Config) -> Result<TrayIcon> {
         menu_label("Capture &full screen", &config.fullscreen_shortcut),
         true,
         menu_icon(MenuIcon::FullScreen),
+        None,
+    );
+    let repeat = IconMenuItem::with_id(
+        MENU_REPEAT_REGION,
+        repeat_menu_label(config.repeat_region_shortcut.as_ref()),
+        false,
+        menu_icon(MenuIcon::Repeat),
         None,
     );
     let screenshots = IconMenuItem::with_id(
@@ -1290,6 +1432,7 @@ fn build_tray_icon(config: &Config) -> Result<TrayIcon> {
     menu.append_items(&[
         &region,
         &fullscreen,
+        &repeat,
         &PredefinedMenuItem::separator(),
         &screenshots,
         &settings,
@@ -1306,6 +1449,7 @@ fn build_tray_icon(config: &Config) -> Result<TrayIcon> {
         *items.borrow_mut() = Some(TrayMenuItems {
             region,
             fullscreen,
+            repeat,
             settings,
             auto_copy,
             auto_save,

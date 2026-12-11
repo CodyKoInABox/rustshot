@@ -44,6 +44,11 @@ pub struct Config {
     pub fullscreen_shortcut: Shortcut,
     /// Opens the interactive area-selection overlay.
     pub region_shortcut: Shortcut,
+    /// Optional third shortcut that captures the most recently selected region again, without
+    /// the overlay. Unset by default, and omitted from the file while unset so older releases
+    /// can still read it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repeat_region_shortcut: Option<Shortcut>,
     /// Directory used by the immediate full-screen capture workflow.
     pub autosave_directory: PathBuf,
     /// File format used when encoding screenshots.
@@ -214,6 +219,21 @@ impl Config {
                 shortcut: self.fullscreen_shortcut.as_str().to_owned(),
             });
         }
+        if let Some(shortcut) = &self.repeat_region_shortcut {
+            let repeat =
+                shortcut
+                    .as_hotkey()
+                    .map_err(|source| ConfigValidationError::InvalidShortcut {
+                        binding: ShortcutBinding::RepeatRegion,
+                        shortcut: shortcut.as_str().to_owned(),
+                        reason: source.to_string(),
+                    })?;
+            if repeat == fullscreen || repeat == region {
+                return Err(ConfigValidationError::DuplicateShortcuts {
+                    shortcut: shortcut.as_str().to_owned(),
+                });
+            }
+        }
 
         if !(1..=100).contains(&self.jpeg_quality) {
             return Err(ConfigValidationError::InvalidJpegQuality(self.jpeg_quality));
@@ -244,6 +264,7 @@ impl Default for Config {
             config_version: CURRENT_CONFIG_VERSION,
             fullscreen_shortcut: default_shortcut(DEFAULT_FULLSCREEN_SHORTCUT),
             region_shortcut: default_shortcut(DEFAULT_REGION_SHORTCUT),
+            repeat_region_shortcut: None,
             autosave_directory: default_autosave_directory(),
             image_format: ScreenshotFormat::default(),
             jpeg_quality: DEFAULT_JPEG_QUALITY,
@@ -551,13 +572,15 @@ impl Default for RgbColor {
     }
 }
 
-/// Identifies one of the two independently configurable capture shortcuts.
+/// Identifies one of the independently configurable capture shortcuts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ShortcutBinding {
     /// Immediate capture of the configured monitor scope.
     Fullscreen,
     /// Interactive region selection.
     Region,
+    /// Capturing the last selected region again without the overlay.
+    RepeatRegion,
 }
 
 impl fmt::Display for ShortcutBinding {
@@ -565,6 +588,7 @@ impl fmt::Display for ShortcutBinding {
         match self {
             Self::Fullscreen => formatter.write_str("fullscreen"),
             Self::Region => formatter.write_str("region"),
+            Self::RepeatRegion => formatter.write_str("repeat-region"),
         }
     }
 }
@@ -606,7 +630,7 @@ pub enum ConfigValidationError {
         reason: String,
     },
     /// Both capture actions would be triggered by the same key combination.
-    #[error("fullscreen and region shortcuts must differ (both are `{shortcut}`)")]
+    #[error("capture shortcuts must all differ (`{shortcut}` is used twice)")]
     DuplicateShortcuts {
         /// Canonical duplicated shortcut.
         shortcut: String,
@@ -870,6 +894,7 @@ mod tests {
             config_version: super::CURRENT_CONFIG_VERSION,
             fullscreen_shortcut: Shortcut::new("alt+F8").expect("valid shortcut"),
             region_shortcut: Shortcut::new("alt+F9").expect("valid shortcut"),
+            repeat_region_shortcut: Some(Shortcut::new("alt+F7").expect("valid shortcut")),
             autosave_directory: PathBuf::from(r"C:\Screenshots"),
             image_format: ScreenshotFormat::Jpeg,
             jpeg_quality: 73,
@@ -907,6 +932,48 @@ mod tests {
         );
         let decoded: Config = toml::from_str(&serialized).expect("deserializes");
         assert_eq!(decoded.tray_left_click, TrayLeftClick::FullScreen);
+    }
+
+    #[test]
+    fn repeat_shortcut_is_unset_by_default_unwritten_and_must_differ() {
+        let config = Config::default();
+        assert_eq!(config.repeat_region_shortcut, None);
+        let serialized = toml::to_string_pretty(&config).expect("serializes");
+        assert!(
+            !serialized.contains("repeat_region_shortcut"),
+            "{serialized}"
+        );
+        assert_eq!(config.validate(), Ok(()));
+
+        let mut config = Config::default();
+        config.repeat_region_shortcut = Some(Shortcut::new("control+shift+F12").unwrap());
+        assert_eq!(config.validate(), Ok(()));
+        let serialized = toml::to_string_pretty(&config).expect("serializes");
+        let decoded: Config = toml::from_str(&serialized).expect("deserializes");
+        assert_eq!(
+            decoded.repeat_region_shortcut,
+            config.repeat_region_shortcut
+        );
+
+        for taken in [
+            super::DEFAULT_REGION_SHORTCUT,
+            super::DEFAULT_FULLSCREEN_SHORTCUT,
+        ] {
+            config.repeat_region_shortcut = Some(Shortcut::new(taken).unwrap());
+            assert!(matches!(
+                config.validate(),
+                Err(ConfigValidationError::DuplicateShortcuts { .. })
+            ));
+        }
+
+        config.repeat_region_shortcut = Some(Shortcut("not-a-real-key".to_owned()));
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigValidationError::InvalidShortcut {
+                binding: super::ShortcutBinding::RepeatRegion,
+                ..
+            })
+        ));
     }
 
     #[test]
