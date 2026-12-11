@@ -6,6 +6,16 @@ internal Rust library crate.
 
 ## [Unreleased]
 
+### Performance
+
+- **Selecting a region repaints less.** The selection phase now uses the same damage tracking as
+  the editor instead of its own special case, and dragging an edge repaints only the strips between
+  the old and the new edge. Headless median per frame (Wine, release build; a Windows runner will
+  differ), 1080p / 4K: drag out a region 0.77 / 2.40 ms to 0.05 / 0.12 ms, move it 1.19 / 4.24 ms to
+  0.07 / 0.20 ms, the highlight jumping between windows 0.87 / 3.05 ms to 0.67 / 2.73 ms, resizing the
+  editor's region 1.03 / 2.32 ms to 0.37 / 1.05 ms.
+- The informational Windows perf workflow now also reports the overlay's per-frame cost.
+
 ### Added
 
 - **Português (Brasil).** The whole interface (Settings, tray menu and tooltip, balloons, error
@@ -19,7 +29,6 @@ internal Rust library crate.
   SIZE_PLACEHOLDER
 - With the **Select tool and nothing selected, the arrow keys move the capture region** by 1 px
   (10 px with Shift), as they already did with Crop. The move can be undone.
-
 - **Dark mode** for Settings and the tray menu. They follow the Windows app theme
   (Settings > Personalization > Colors) and switch live when it changes. A new **Color theme**
   setting (`theme` = `"system"`, `"light"` or `"dark"` in `config.toml`, omitted while it is the default
@@ -95,6 +104,18 @@ internal Rust library crate.
 
 ### Changed
 
+- **The editor repaints only what changed.** Drawing, shape previews, dragging or resizing an
+  object, typing, popups, tooltips, toolbar hover and region resizing now repaint (and present)
+  just the affected pixels instead of the whole screen. In a headless benchmark of the editor's
+  paint code (median per frame, no GPU or window), a pen stroke went from 1.9 ms to 0.08 ms at
+  1080p and from about 8 ms to 0.1 ms at 4K; resizing the capture region, the heaviest case, went
+  from about 12 ms to 2.3 ms at 4K. A test compares every frame of a scripted editing session with a
+  full repaint at 100%, 150% and 200% scaling.
+- Copying a screenshot is faster. The clipboard PNG is now compressed in parallel bands (zlib level 1,
+  Sub filter, plain RGB instead of RGBA), the bitmap is converted on several threads, and the editor
+  no longer copies the whole image when you press copy, save or print. On a 3840x2160 screenshot under
+  Wine on an 8-thread box that is about 3x less encode work on the critical path (about 53 ms down to
+  16 ms for the editor export, bitmap and PNG together). The clipboard PNG is also smaller on UI content.
 - **Esc steps back one level at a time**: it closes an open popup or discards the text or
   callout being typed, then cancels a drag, then deselects the selected object, and only then
   cancels the capture. Esc never deletes annotations.

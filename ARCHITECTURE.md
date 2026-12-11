@@ -56,8 +56,8 @@ captured pixels and clipboard contents are never logged.
 - `encode`: PNG/JPEG encoding and collision-safe, atomic output writes.
 - `png_parallel`: the default and best PNG writer. It filters and deflates bands of rows on
   several threads, ends each band with a sync flush, and joins them into a single zlib stream
-  (Adler-32 combined), so the output is a standard PNG. Fast mode and the clipboard PNG still use
-  the png crate's fdeflate path.
+  (Adler-32 combined), so the output is a standard PNG. The clipboard PNG uses the same writer at zlib level 1 with the Sub filter, and
+  Fast mode still uses the png crate's fdeflate path.
 - `platform/windows/capture`: monitor and virtual-desktop capture.
 - `snap`: platform-independent window snapping. It clips a z-ordered window list to the captured
   frame, answers "topmost window under this point", and tracks the hover/click/drag state.
@@ -142,8 +142,26 @@ mutate the preview object in place, so idle movement and dragging do not clone t
 
 System glyph rasterization is cached in a bounded 2,048-entry cache. Capture, encoding, and printer
 work stay off the event loop, while the overlay uses a software buffer sized to the active monitor.
-Softbuffer keeps that buffer between presents, so while a selection is dragged the overlay restores
-only the previous selection and label area to the dimmed source and presents just the changed
-rectangle. Editor frames repaint fully but skip dimming the area the committed frame covers. The
-pixel kernels live in the platform-independent `raster` module; `examples/perf_bench.rs` measures
-them headlessly.
+Softbuffer keeps that buffer between presents, so while a selection is dragged the overlay repaints
+and presents only the pixels that changed.
+
+Selection and editor frames are drawn by one routine each (`paint_selection` and `paint_editor`)
+through a handful of primitives, and each frame runs it twice (`src/overlay/paint.rs`). First it
+records a display list: one entry per drawing call, holding a hash of the call's arguments and the pixels it can touch, with nothing
+painted. Diffing that list against the previous frame's gives the pixels that can differ (a pixel
+touched only by calls that match, in order, comes out the same), kept as a few damage rectangles.
+Then the routine runs again clipped to each rectangle, where every primitive writes exactly what
+an unclipped call would, and only those rectangles are presented. Calls that read their
+neighbours (pixelation) are repainted whole, the committed frame's blit carries a revision that
+changes whenever its pixels may. A call that paints exactly its bounds with content that depends
+only on those bounds (the undimmed region) is recorded as a "slot": replacing it with the same
+call at other bounds damages only the strips between the two rectangles, so dragging an edge
+repaints the edge and not the region. The dimmed background is one constant call that skips the
+area the undimmed region will cover anyway. Tests compare every frame of scripted selection and
+editor sessions with a full repaint at 1x, 1.5x and 2x.
+
+The pixel kernels live in the platform-independent `raster` module; `examples/perf_bench.rs`
+measures them headlessly. The editor's per-frame cost (full against incremental repaint) is
+measured by an ignored test in the binary, since the overlay is Windows-only code:
+`cargo test --release editor_frame_cost -- --ignored --nocapture`. It covers the selection phase
+too, and the informational perf workflow runs it on a Windows runner.

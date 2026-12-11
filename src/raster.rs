@@ -193,6 +193,41 @@ pub fn copy_rgba_rect(buffer: &mut [u32], rgba: &[u8], width: usize, rect: Rect)
     for_each_row(buffer, rgba, width, rect, convert_row);
 }
 
+/// [blit_rgba] that only writes inside `clip`; pixels there come out exactly as
+/// an unclipped blit leaves them.
+#[allow(clippy::too_many_arguments)]
+pub fn blit_rgba_clipped(
+    buffer: &mut [u32],
+    buffer_width: usize,
+    buffer_height: usize,
+    rgba: &[u8],
+    rgba_width: usize,
+    rgba_height: usize,
+    x: usize,
+    y: usize,
+    clip: Rect,
+) {
+    let right = (x + rgba_width).min(buffer_width).min(clip.right());
+    let bottom = (y + rgba_height).min(buffer_height).min(clip.bottom());
+    let left = x.max(clip.x);
+    let top = y.max(clip.y);
+    if right <= left || bottom <= top {
+        return;
+    }
+    let width = right - left;
+    for row in top..bottom {
+        let start = row * buffer_width + left;
+        let source_start = ((row - y) * rgba_width + (left - x)) * 4;
+        let (Some(destination), Some(source)) = (
+            buffer.get_mut(start..start + width),
+            rgba.get(source_start..source_start + width * 4),
+        ) else {
+            break;
+        };
+        convert_row(destination, source);
+    }
+}
+
 /// Copies a whole RGBA frame to `(x, y)` in a larger buffer, clipping at its
 /// right and bottom edges. Returns the rectangle that was written.
 #[allow(clippy::too_many_arguments)]
