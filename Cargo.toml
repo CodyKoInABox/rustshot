@@ -59,10 +59,13 @@ windows = { version = "0.62", features = [
 [build-dependencies]
 winresource = "0.1"
 
+# Measured with fat LTO: opt-level 3 is ~3% larger than "z" with thin LTO but encodes PNG/JPEG
+# and flattens annotations about 2x faster. Per-package opt-level overrides do not survive
+# fat LTO, so this is a whole-binary choice.
 [profile.release]
 codegen-units = 1
-lto = "thin"
-opt-level = "z"
+lto = "fat"
+opt-level = 3
 panic = "abort"
 strip = "symbols"
 

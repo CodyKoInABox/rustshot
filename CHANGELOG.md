@@ -4,6 +4,14 @@ All notable user-visible changes to RustShot are recorded here. RustShot follows
 versioning for the desktop application and its persisted configuration, not for the unpublished
 internal Rust library crate.
 
+## [Unreleased]
+
+### Changed
+
+- Release builds use fat link-time optimization and speed-optimized code generation. Copy, save,
+  and annotation flattening are about twice as fast (PNG "Fast" about 7x) for a ~3% larger
+  executable.
+
 ## [1.0.1] - 2026-11-06
 
 ### Fixed
