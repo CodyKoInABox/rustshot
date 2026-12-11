@@ -21,6 +21,7 @@ use rustshot::config::{
     Config, ConfigValidationError, MonitorScope, PngCompression, ScreenshotFormat, Shortcut,
     ShortcutBinding, CURRENT_CONFIG_VERSION,
 };
+use rustshot::platform::windows::autostart;
 use windows::{
     core::{Error as WindowsError, PCWSTR},
     Win32::{
@@ -66,6 +67,7 @@ const IDC_PNG_COMPRESSION_LABEL: i32 = 1013;
 const IDC_PNG_HELP: i32 = 1014;
 const IDC_REGION_AUTO_COPY: i32 = 1015;
 const IDC_REGION_AUTOSAVE: i32 = 1016;
+const IDC_LAUNCH_AT_STARTUP: i32 = 1017;
 
 const WM_SETTINGS_RESULT: u32 = WM_APP + 41;
 const WM_SETTINGS_FOCUS: u32 = WM_APP + 42;
@@ -134,7 +136,7 @@ const VK_OEM_6: u32 = 0xdd;
 const VK_OEM_7: u32 = 0xde;
 const VK_PLAY: u32 = 0xfa;
 
-const INTERACTIVE_CONTROLS: [i32; 13] = [
+const INTERACTIVE_CONTROLS: [i32; 14] = [
     IDC_FULLSCREEN_SHORTCUT,
     IDC_REGION_SHORTCUT,
     IDC_AUTOSAVE_DIRECTORY,
@@ -146,6 +148,7 @@ const INTERACTIVE_CONTROLS: [i32; 13] = [
     IDC_INCLUDE_CURSOR,
     IDC_REGION_AUTO_COPY,
     IDC_REGION_AUTOSAVE,
+    IDC_LAUNCH_AT_STARTUP,
     IDC_RESTORE_DEFAULTS,
     IDOK,
 ];
@@ -233,6 +236,8 @@ pub fn run_settings_dialog(
     let mut state = DialogState {
         initial_config: config.clone(),
         initial_snapshot: None,
+        initial_launch_at_startup: false,
+        launch_at_startup_readable: true,
         submit: Arc::new(submit),
         feedback,
         pending: false,
@@ -273,6 +278,10 @@ pub fn run_settings_dialog(
 struct DialogState {
     initial_config: Config,
     initial_snapshot: Option<ControlSnapshot>,
+    /// Effective startup state read from the registry when the dialog opened.
+    initial_launch_at_startup: bool,
+    /// False when the registry could not be read; the checkbox is disabled then.
+    launch_at_startup_readable: bool,
     submit: SubmitCallback,
     feedback: Arc<Mutex<Option<ApplyResult>>>,
     pending: bool,
@@ -315,7 +324,10 @@ unsafe fn settings_dialog_proc_inner(
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, lparam.0);
         (*state).window_handle.attach(hwnd);
         let initial_config = (*state).initial_config.clone();
-        match initialize_controls(hwnd, &initial_config).and_then(|()| read_snapshot(hwnd)) {
+        match initialize_controls(hwnd, &initial_config)
+            .and_then(|()| initialize_launch_at_startup(hwnd, &mut *state))
+            .and_then(|()| read_snapshot(hwnd))
+        {
             Ok(snapshot) => (*state).initial_snapshot = Some(snapshot),
             Err(error) => {
                 (*state).fatal_error = Some(format!("{error:#}"));
@@ -358,7 +370,9 @@ unsafe fn settings_dialog_proc_inner(
                     1
                 }
                 IDC_RESTORE_DEFAULTS => {
-                    if let Err(error) = apply_config_to_controls(hwnd, &Config::default()) {
+                    if let Err(error) = apply_config_to_controls(hwnd, &Config::default())
+                        .and_then(|()| reset_launch_at_startup(hwnd, &*state))
+                    {
                         show_native_error(
                             hwnd,
                             "Could not restore defaults",
@@ -438,6 +452,19 @@ unsafe fn handle_apply_result(hwnd: HWND, state: *mut DialogState) -> isize {
     set_pending(hwnd, false);
     match result {
         Ok(()) => {
+            if let Err(error) = commit_launch_at_startup(hwnd, &*state) {
+                // The other settings were saved; keep the dialog open so the
+                // user sees why the startup option did not change.
+                (*state).initial_snapshot = read_snapshot(hwnd)
+                    .ok()
+                    .or((*state).initial_snapshot.take());
+                show_native_error(
+                    hwnd,
+                    "Could not change launch at Windows startup",
+                    &format!("{error:#}"),
+                );
+                return 1;
+            }
             let _ = EndDialog(hwnd, IDOK as isize);
         }
         Err(error) => show_native_error(hwnd, "Could not save settings", &error),
@@ -1043,6 +1070,7 @@ struct ControlSnapshot {
     include_cursor: u32,
     region_auto_copy: u32,
     region_autosave: u32,
+    launch_at_startup: u32,
 }
 
 fn read_snapshot(hwnd: HWND) -> Result<ControlSnapshot> {
@@ -1071,7 +1099,71 @@ fn read_snapshot(hwnd: HWND) -> Result<ControlSnapshot> {
         include_cursor: unsafe { IsDlgButtonChecked(hwnd, IDC_INCLUDE_CURSOR) },
         region_auto_copy: unsafe { IsDlgButtonChecked(hwnd, IDC_REGION_AUTO_COPY) },
         region_autosave: unsafe { IsDlgButtonChecked(hwnd, IDC_REGION_AUTOSAVE) },
+        launch_at_startup: unsafe { IsDlgButtonChecked(hwnd, IDC_LAUNCH_AT_STARTUP) },
     })
+}
+
+fn set_checked(hwnd: HWND, control_id: i32, checked: bool) -> Result<()> {
+    // SAFETY: the checkbox belongs to this live settings dialog.
+    unsafe {
+        CheckDlgButton(
+            hwnd,
+            control_id,
+            if checked { BST_CHECKED } else { BST_UNCHECKED },
+        )
+    }
+    .with_context(|| format!("could not update settings option {control_id}"))
+}
+
+fn is_checked(hwnd: HWND, control_id: i32) -> bool {
+    // SAFETY: the checkbox belongs to this live settings dialog.
+    unsafe { IsDlgButtonChecked(hwnd, control_id) == BST_CHECKED.0 }
+}
+
+/// Shows the startup option as the registry currently reports it, including a
+/// disable made in Task Manager or Windows Settings.
+///
+/// # Safety
+/// `state` must point to the live dialog state.
+unsafe fn initialize_launch_at_startup(hwnd: HWND, state: &mut DialogState) -> Result<()> {
+    match autostart::is_enabled_now() {
+        Ok(enabled) => {
+            state.initial_launch_at_startup = enabled;
+            state.launch_at_startup_readable = true;
+            set_checked(hwnd, IDC_LAUNCH_AT_STARTUP, enabled)
+        }
+        Err(_) => {
+            state.initial_launch_at_startup = false;
+            state.launch_at_startup_readable = false;
+            set_checked(hwnd, IDC_LAUNCH_AT_STARTUP, false)?;
+            set_control_enabled(hwnd, IDC_LAUNCH_AT_STARTUP, false)
+        }
+    }
+}
+
+/// # Safety
+/// `state` must point to the live dialog state.
+unsafe fn reset_launch_at_startup(hwnd: HWND, state: &DialogState) -> Result<()> {
+    if state.launch_at_startup_readable {
+        set_checked(hwnd, IDC_LAUNCH_AT_STARTUP, false)?;
+    }
+    Ok(())
+}
+
+/// Writes the startup option only when the user changed it, so saving other
+/// settings never re-enables an entry that Task Manager disabled.
+///
+/// # Safety
+/// `state` must point to the live dialog state.
+unsafe fn commit_launch_at_startup(hwnd: HWND, state: &DialogState) -> Result<()> {
+    if !state.launch_at_startup_readable {
+        return Ok(());
+    }
+    let desired = is_checked(hwnd, IDC_LAUNCH_AT_STARTUP);
+    if desired == state.initial_launch_at_startup {
+        return Ok(());
+    }
+    autostart::set_enabled_for_current_executable(desired)
 }
 
 fn update_codec_control_state(hwnd: HWND) -> Result<()> {
@@ -1326,6 +1418,7 @@ mod tests {
             ("IDC_PNG_HELP", IDC_PNG_HELP),
             ("IDC_REGION_AUTO_COPY", IDC_REGION_AUTO_COPY),
             ("IDC_REGION_AUTOSAVE", IDC_REGION_AUTOSAVE),
+            ("IDC_LAUNCH_AT_STARTUP", IDC_LAUNCH_AT_STARTUP),
         ];
 
         for (name, value) in expected {

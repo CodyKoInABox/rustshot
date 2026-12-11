@@ -18,8 +18,11 @@ mod single_instance;
 fn main() {
     diagnostics::initialize();
     install_panic_dialog();
+    let launched_by_autostart = rustshot::platform::windows::autostart::launched_by_autostart();
     let _single_instance = match single_instance::SingleInstance::acquire() {
         Ok(Some(instance)) => instance,
+        // A startup launch while RustShot already runs just exits quietly.
+        Ok(None) if launched_by_autostart => return,
         Ok(None) => {
             rfd::MessageDialog::new()
                 .set_level(rfd::MessageLevel::Info)
@@ -40,6 +43,14 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // Keeps a portable startup entry pointing at this executable if it moved.
+    // One registry read when startup is off; never clears a Task Manager disable.
+    if let Err(error) = rustshot::platform::windows::autostart::sync_current_executable() {
+        diagnostics::record_error(
+            "Could not update the launch-at-startup entry",
+            &error.to_string(),
+        );
+    }
     if let Err(error) = app::run() {
         diagnostics::record_error("Rustshot could not start", &error.to_string());
         rfd::MessageDialog::new()
