@@ -516,18 +516,10 @@ const MAX_CLIPBOARD_PIXELS: usize = 1 << 28;
 
 /// Reads the image on the clipboard, if there is one, as an opaque frame at the origin.
 ///
-/// The registered "PNG" format is preferred because it keeps the exact pixels. Otherwise the
-/// bitmap (`CF_DIB`, or `CF_DIBV5` which starts the same way) is used: 24- or 32-bit,
+/// The bitmap (`CF_DIB`, or `CF_DIBV5` which starts the same way) is used: 24- or 32-bit,
 /// `BI_RGB` or `BI_BITFIELDS`, bottom-up or top-down. Any alpha channel is ignored, as
 /// many programs leave it at zero.
 pub fn read_image_from_clipboard() -> Result<Option<Frame>> {
-    if let Some(format) = png_clipboard_format() {
-        if let Some(bytes) = clipboard_bytes(format)? {
-            if let Ok(frame) = decode_png(&bytes) {
-                return Ok(Some(frame));
-            }
-        }
-    }
     for format in [u32::from(CF_DIB.0), 17 /* CF_DIBV5 */] {
         if let Some(bytes) = clipboard_bytes(format)? {
             if let Some(frame) = decode_dib(&bytes) {
@@ -567,19 +559,6 @@ fn clipboard_bytes(format: u32) -> Result<Option<Vec<u8>>> {
     // SAFETY: pairs with the successful lock above.
     let _ = unsafe { GlobalUnlock(memory) };
     Ok(Some(bytes))
-}
-
-fn decode_png(bytes: &[u8]) -> Result<Frame> {
-    let image = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
-        .context("the clipboard PNG could not be decoded")?
-        .to_rgba8();
-    let (width, height) = image.dimensions();
-    let mut rgba = image.into_raw();
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        pixel[3] = 255;
-    }
-    Frame::new(crate::frame::PhysicalPoint::new(0, 0), width, height, rgba)
-        .context("the clipboard PNG has no usable size")
 }
 
 fn le_u32(bytes: &[u8], at: usize) -> Option<u32> {
@@ -742,12 +721,7 @@ mod tests {
         let mut out = Vec::new();
         out.extend_from_slice(&40_u32.to_le_bytes());
         out.extend_from_slice(&width.to_le_bytes());
-        let stored_height = if rows_top_down.len() == 1 && height < 0 {
-            height
-        } else {
-            height
-        };
-        out.extend_from_slice(&stored_height.to_le_bytes());
+        out.extend_from_slice(&height.to_le_bytes());
         out.extend_from_slice(&1_u16.to_le_bytes());
         out.extend_from_slice(&bit_count.to_le_bytes());
         out.extend_from_slice(&[0; 24]);
@@ -775,7 +749,7 @@ mod tests {
     #[test]
     fn decodes_24_bit_dibs_with_row_padding_and_rejects_junk() {
         // 1x2 at 24 bits: each row is 3 bytes padded to 4.
-        let rows = vec![vec![1, 2, 3, 0], vec![4, 5, 6, 0]];
+        let rows = [vec![1, 2, 3, 0], vec![4, 5, 6, 0]];
         let frame = super::decode_dib(&dib(1, 2, 24, &[rows[1].clone(), rows[0].clone()])).unwrap();
         assert_eq!(frame.rgba(), &[3, 2, 1, 255, 6, 5, 4, 255]);
         assert!(super::decode_dib(&[0; 8]).is_none());

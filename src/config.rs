@@ -1035,7 +1035,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn pin_clipboard_shortcut_is_unset_by_default_and_only_written_when_set() {
         let mut config = Config::default();
         assert_eq!(config.pin_clipboard_shortcut, None);
@@ -1063,6 +1062,7 @@ mod tests {
         ));
     }
 
+    #[test]
     fn region_across_all_displays_is_off_by_default_and_only_written_when_on() {
         assert!(!Config::default().region_all_displays);
         let serialized = toml::to_string_pretty(&Config::default()).expect("serializes");
