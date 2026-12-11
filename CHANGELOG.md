@@ -8,6 +8,12 @@ internal Rust library crate.
 
 ### Added
 
+- **Repeat last region**: an optional global shortcut (off by default; set it in Settings under
+  Keyboard shortcuts) and a tray menu item that capture the last selected region again with no
+  overlay, then copy and/or autosave like a normal region capture. The region is remembered in
+  memory only. If it is no longer on screen, for example after unplugging a monitor, RustShot says
+  so instead of capturing something else. The new `repeat_region_shortcut` key in `config.toml` is
+  omitted while unset, so older versions can still read the file.
 - **Snap to windows** in the region selector. Before you drag, RustShot highlights the visible
   window under the pointer, using its real frame bounds (without the invisible resize border).
   Click once to select exactly that window, or drag for a free region as before. Minimized,
