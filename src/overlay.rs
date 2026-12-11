@@ -39,8 +39,6 @@ const DEFAULT_BUTTON_SIZE: i32 = 38;
 const MIN_BUTTON_SIZE: i32 = 24;
 /// Overlay background brightness outside the selection, in percent.
 const DIM_BRIGHTNESS: u8 = 42;
-const DIMENSION_LABEL_WIDTH: i32 = 82;
-const DIMENSION_LABEL_HEIGHT: i32 = 20;
 
 const PALETTE: [Color; 6] = [
     Color::rgba(255, 64, 64, 255),
@@ -194,6 +192,10 @@ impl Overlay {
         match event {
             WindowEvent::CloseRequested => OverlayOutcome::Cancel,
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                let scale = self.window.scale_factor();
+                if let Some(editor) = &mut self.editor {
+                    editor.ui_scale = scale;
+                }
                 self.buffer_state = BufferState::Unknown;
                 self.window.request_redraw();
                 OverlayOutcome::None
@@ -383,6 +385,7 @@ impl Overlay {
             selected: None,
             manipulation_base: None,
             committed_preview: None,
+            ui_scale: self.window.scale_factor(),
         })
     }
 
@@ -822,7 +825,13 @@ impl Overlay {
             }
             draw_border(&mut buffer, width, height, selection, 0x00ffffff);
             if editor.tool == Tool::Crop {
-                draw_resize_handles(&mut buffer, width, height, pixel_rect_bounds(selection));
+                draw_resize_handles(
+                    &mut buffer,
+                    width,
+                    height,
+                    pixel_rect_bounds(selection),
+                    editor.handle_radius(),
+                );
             }
             let selected_bounds = editor
                 .gesture
@@ -844,6 +853,7 @@ impl Overlay {
                     height,
                     editor.selection,
                     selected_bounds,
+                    editor.handle_radius(),
                 );
             }
             let layout = editor.toolbar_layout(width, height, self.window.scale_factor());
@@ -855,16 +865,31 @@ impl Overlay {
                 layout,
                 self.hovered_button,
             );
-            draw_shortcut_hints(&mut buffer, width, height);
+            let scale = self.window.scale_factor();
+            draw_shortcut_hints(&mut buffer, width, height, scale, layout.background());
             if let Some(button) = self.hovered_button {
-                draw_tooltip(&mut buffer, width, height, layout, button, button.tooltip());
+                draw_tooltip(
+                    &mut buffer,
+                    width,
+                    height,
+                    layout,
+                    button,
+                    button.tooltip(),
+                    scale,
+                );
             }
         } else {
             let selection = self
                 .selection_anchor
                 .zip(self.selection_cursor)
                 .and_then(|(anchor, cursor)| PixelRect::between(anchor, cursor));
-            let content = draw_selection_phase(&mut buffer, &self.source, selection, previous);
+            let content = draw_selection_phase(
+                &mut buffer,
+                &self.source,
+                selection,
+                previous,
+                self.window.scale_factor(),
+            );
             self.buffer_state = BufferState::Selection(content);
             if let (true, BufferState::Selection(before)) = (damage_only, previous) {
                 let damage: Vec<softbuffer::Rect> = match (before, content) {
@@ -903,9 +928,21 @@ struct Editor {
     /// Exact flattening of committed commands. `None` means the document is
     /// empty and `frame` itself is the committed image.
     committed_preview: Option<Frame>,
+    /// Display scale factor (1.0 = 96 DPI) for handle sizes and hit areas.
+    ui_scale: f64,
 }
 
 impl Editor {
+    fn handle_radius(&self) -> i32 {
+        scaled_ui_size(HANDLE_RADIUS, self.ui_scale)
+    }
+
+    fn hit_radius(&self) -> f32 {
+        #[allow(clippy::cast_possible_truncation)]
+        let scale = sanitized_scale(self.ui_scale) as f32;
+        HANDLE_HIT_RADIUS * scale
+    }
+
     fn preferences(&self) -> EditorPreferences {
         EditorPreferences {
             tool: self.tool.preference(),
@@ -1082,15 +1119,16 @@ impl Editor {
     }
 
     fn begin_object_transform(&mut self, point: Point) -> Result<bool> {
+        let hit_radius = self.hit_radius();
         let handle = self.selected.and_then(|index| {
             self.document
                 .annotation(index)
-                .and_then(|annotation| ResizeHandle::at(annotation.bounds(), point))
+                .and_then(|annotation| ResizeHandle::at(annotation.bounds(), point, hit_radius))
                 .map(|handle| (index, handle))
         });
         let (index, operation) = if let Some((index, handle)) = handle {
             (index, ObjectOperation::Resize(handle))
-        } else if let Some(index) = self.document.hit_test(point, HANDLE_HIT_RADIUS) {
+        } else if let Some(index) = self.document.hit_test(point, hit_radius) {
             self.selected = Some(index);
             (index, ObjectOperation::Move)
         } else {
@@ -1159,7 +1197,7 @@ impl Editor {
                 .as_ref()
                 .map(|gesture| gesture.handle)
                 .or_else(|| {
-                    selection_resize_handle(self.selection, point)
+                    selection_resize_handle(self.selection, point, self.hit_radius())
                         .or_else(|| self.selection.contains(point).then_some(ResizeHandle::Move))
                 }),
             Tool::Select => self.object_handle_at(point),
@@ -1209,11 +1247,12 @@ impl Editor {
         ResizeHandle::at(
             annotation.bounds(),
             self.selection.to_annotation_point(point),
+            self.hit_radius(),
         )
     }
 
     fn erase_at(&mut self, point: Point) -> Result<bool> {
-        let Some(index) = self.document.hit_test(point, HANDLE_HIT_RADIUS) else {
+        let Some(index) = self.document.hit_test(point, self.hit_radius()) else {
             return Ok(false);
         };
         let changed = self.document.delete(index);
@@ -1270,7 +1309,7 @@ impl Editor {
     }
 
     fn begin_crop(&mut self, point: PixelPoint) -> bool {
-        let Some(handle) = selection_resize_handle(self.selection, point)
+        let Some(handle) = selection_resize_handle(self.selection, point, self.hit_radius())
             .or_else(|| self.selection.contains(point).then_some(ResizeHandle::Move))
         else {
             return false;
@@ -1563,7 +1602,7 @@ enum ResizeHandle {
 }
 
 impl ResizeHandle {
-    fn at(bounds: Bounds, point: Point) -> Option<Self> {
+    fn at(bounds: Bounds, point: Point, hit_radius: f32) -> Option<Self> {
         let centers = [
             (Self::NorthWest, Point::new(bounds.left(), bounds.top())),
             (Self::North, Point::new(bounds.center().x(), bounds.top())),
@@ -1578,8 +1617,7 @@ impl ResizeHandle {
             (Self::West, Point::new(bounds.left(), bounds.center().y())),
         ];
         centers.into_iter().find_map(|(handle, center)| {
-            ((center.x() - point.x()).hypot(center.y() - point.y()) <= HANDLE_HIT_RADIUS)
-                .then_some(handle)
+            ((center.x() - point.x()).hypot(center.y() - point.y()) <= hit_radius).then_some(handle)
         })
     }
 
@@ -1775,6 +1813,11 @@ impl ToolbarButton {
         }
     }
 
+    /// Buttons that begin a new group get a thin divider on their left edge.
+    const fn starts_group(self) -> bool {
+        matches!(self, Self::Undo | Self::Color | Self::Save)
+    }
+
     const fn tooltip(self) -> &'static str {
         match self {
             Self::Select => "Select/move/resize (V)",
@@ -1806,6 +1849,7 @@ impl ToolbarButton {
 struct ToolbarLayout {
     x: i32,
     y: i32,
+    padding: i32,
     button_size: i32,
     columns: i32,
     rows: i32,
@@ -1851,10 +1895,21 @@ impl ToolbarLayout {
         Self {
             x,
             y,
+            padding,
             button_size,
             columns,
             rows,
         }
+    }
+
+    /// The painted toolbar background: buttons plus padding, as x, y, width, height.
+    fn background(self) -> (i32, i32, i32, i32) {
+        (
+            self.x - self.padding,
+            self.y - self.padding,
+            self.button_size * self.columns + self.padding * 2,
+            self.button_size * self.rows + self.padding * 2,
+        )
     }
 
     fn button_at(self, point: PixelPoint) -> Option<ToolbarButton> {
@@ -1874,12 +1929,16 @@ impl ToolbarLayout {
     }
 }
 
-fn scaled_ui_size(base: i32, scale_factor: f64) -> i32 {
-    let scale_factor = if scale_factor.is_finite() {
+fn sanitized_scale(scale_factor: f64) -> f64 {
+    if scale_factor.is_finite() {
         scale_factor.clamp(1.0, 8.0)
     } else {
         1.0
-    };
+    }
+}
+
+fn scaled_ui_size(base: i32, scale_factor: f64) -> i32 {
+    let scale_factor = sanitized_scale(scale_factor);
     #[allow(clippy::cast_possible_truncation)]
     let scaled = (f64::from(base) * scale_factor).round() as i32;
     scaled.max(1)
@@ -1982,10 +2041,15 @@ fn pixel_rect_bounds(rect: PixelRect) -> Bounds {
     .expect("pixel rectangle bounds are finite")
 }
 
-fn selection_resize_handle(selection: PixelRect, point: PixelPoint) -> Option<ResizeHandle> {
+fn selection_resize_handle(
+    selection: PixelRect,
+    point: PixelPoint,
+    hit_radius: f32,
+) -> Option<ResizeHandle> {
     ResizeHandle::at(
         pixel_rect_bounds(selection),
         Point::new(point.x as f32, point.y as f32),
+        hit_radius,
     )
 }
 
@@ -2054,6 +2118,7 @@ fn draw_selection_phase(
     source: &Frame,
     selection: Option<PixelRect>,
     previous: BufferState,
+    scale: f64,
 ) -> Option<raster::Rect> {
     let (width, height) = source_area(source);
     match previous {
@@ -2072,13 +2137,12 @@ fn draw_selection_phase(
         selection,
         0x00ffffff,
     );
-    draw_dimensions(buffer, source.width(), source.height(), selection);
-    let (label_x, label_y) = dimension_label_origin(selection);
+    let label = draw_dimensions(buffer, source.width(), source.height(), selection, scale);
     let label = raster::Rect::from_edges_clipped(
-        i64::from(label_x),
-        i64::from(label_y),
-        i64::from(label_x) + i64::from(DIMENSION_LABEL_WIDTH),
-        i64::from(label_y) + i64::from(DIMENSION_LABEL_HEIGHT),
+        i64::from(label.x),
+        i64::from(label.y),
+        i64::from(label.x) + i64::from(label.width),
+        i64::from(label.y) + i64::from(label.height),
         width,
         height,
     );
@@ -2136,29 +2200,98 @@ fn draw_border(buffer: &mut [u32], width: u32, height: u32, rect: PixelRect, col
     draw_line(buffer, width, height, left, bottom, left, top, color, 1);
 }
 
-fn dimension_label_origin(rect: PixelRect) -> (i32, i32) {
-    let x = rect
-        .right()
-        .saturating_sub(DIMENSION_LABEL_WIDTH)
-        .max(rect.x)
-        .max(0);
-    (x, rect.y.max(0))
+/// Geometry of the size readout shown while dragging a selection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DimensionLabel {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    /// Integer size of one bitmap-font pixel.
+    glyph: i32,
+    padding: i32,
 }
 
-fn draw_dimensions(buffer: &mut [u32], width: u32, height: u32, rect: PixelRect) {
-    let (x, y) = dimension_label_origin(rect);
+/// Places the readout just above the selection's top-left corner so it never
+/// hides the pixels being captured, and falls back to just inside the top-left
+/// corner when the selection touches the top of the screen.
+fn dimension_label(
+    rect: PixelRect,
+    text_len: usize,
+    scale: f64,
+    screen_width: u32,
+) -> DimensionLabel {
+    #[allow(clippy::cast_possible_truncation)]
+    let glyph = sanitized_scale(scale).round().clamp(1.0, 4.0) as i32;
+    let padding = scaled_ui_size(6, scale);
+    let gap = scaled_ui_size(4, scale);
+    let characters = i32::try_from(text_len).unwrap_or(0);
+    // Each glyph is five pixels wide with one pixel of spacing.
+    let width = (characters * 6 - 1).max(0) * glyph + padding * 2;
+    let height = 7 * glyph + padding * 2;
+    let maximum_x = i32::try_from(screen_width)
+        .unwrap_or(i32::MAX)
+        .saturating_sub(width)
+        .max(0);
+    let above = rect.y.saturating_sub(height + gap);
+    let (x, y) = if above >= 0 {
+        (rect.x.clamp(0, maximum_x), above)
+    } else {
+        (
+            rect.x.saturating_add(gap).clamp(0, maximum_x),
+            rect.y.saturating_add(gap).max(0),
+        )
+    };
+    DimensionLabel {
+        x,
+        y,
+        width,
+        height,
+        glyph,
+        padding,
+    }
+}
+
+/// Formats "WIDTHxHEIGHT" into a stack buffer: no allocation per frame.
+fn dimension_text(buffer: &mut [u8; 24], rect: PixelRect) -> &str {
+    use std::io::Write as _;
+    let mut cursor = &mut buffer[..];
+    let _ = write!(cursor, "{}x{}", rect.width, rect.height);
+    let written = 24 - cursor.len();
+    std::str::from_utf8(&buffer[..written]).unwrap_or_default()
+}
+
+fn draw_dimensions(
+    buffer: &mut [u32],
+    width: u32,
+    height: u32,
+    rect: PixelRect,
+    scale: f64,
+) -> DimensionLabel {
+    let mut storage = [0_u8; 24];
+    let text = dimension_text(&mut storage, rect);
+    let label = dimension_label(rect, text.len(), scale, width);
     fill_rect(
         buffer,
         width,
         height,
-        x,
-        y,
-        DIMENSION_LABEL_WIDTH,
-        DIMENSION_LABEL_HEIGHT,
+        label.x,
+        label.y,
+        label.width,
+        label.height,
         0x00_15171d,
     );
-    let text = format!("{}x{}", rect.width, rect.height);
-    draw_text(buffer, width, height, x + 6, y + 6, &text, 0x00ffffff, 1);
+    draw_text(
+        buffer,
+        width,
+        height,
+        label.x + label.padding,
+        label.y + label.padding,
+        text,
+        0x00ffffff,
+        label.glyph,
+    );
+    label
 }
 
 fn draw_toolbar(
@@ -2169,18 +2302,19 @@ fn draw_toolbar(
     layout: ToolbarLayout,
     hovered: Option<ToolbarButton>,
 ) {
-    let toolbar_width = layout.button_size * layout.columns;
-    let toolbar_height = layout.button_size * layout.rows;
+    let (background_x, background_y, background_width, background_height) = layout.background();
     fill_rect(
         buffer,
         width,
         height,
-        layout.x - TOOLBAR_PADDING,
-        layout.y - TOOLBAR_PADDING,
-        toolbar_width + TOOLBAR_PADDING * 2,
-        toolbar_height + TOOLBAR_PADDING * 2,
+        background_x,
+        background_y,
+        background_width,
+        background_height,
         0x00_171a22,
     );
+    let divider_width = (layout.button_size / 24).max(1) * 2;
+    let divider_inset = layout.button_size / 5;
 
     for (index, button) in ToolbarButton::ALL.iter().copied().enumerate() {
         let index = i32::try_from(index).unwrap_or_default();
@@ -2214,6 +2348,18 @@ fn draw_toolbar(
             layout.button_size,
             editor,
         );
+        if button.starts_group() {
+            fill_rect(
+                buffer,
+                width,
+                height,
+                x - divider_width / 2,
+                y + divider_inset,
+                divider_width,
+                layout.button_size - divider_inset * 2,
+                0x00_6a728a,
+            );
+        }
     }
 }
 
@@ -2229,6 +2375,14 @@ fn draw_toolbar_icon(
     editor: &Editor,
 ) {
     let mut icon = ToolbarIconPainter::new(buffer, width, height, x, y, size);
+    let unavailable = match button {
+        ToolbarButton::Undo => !editor.document.can_undo(),
+        ToolbarButton::Redo => !editor.document.can_redo(),
+        _ => false,
+    };
+    if unavailable {
+        icon.ink = 0x00_5f6678;
+    }
 
     match button {
         ToolbarButton::Select => {
@@ -2400,6 +2554,7 @@ struct ToolbarIconPainter<'a> {
     origin_y: i32,
     extent: i32,
     stroke: i32,
+    ink: u32,
 }
 
 impl<'a> ToolbarIconPainter<'a> {
@@ -2414,6 +2569,7 @@ impl<'a> ToolbarIconPainter<'a> {
             origin_y: y + (size - extent) / 2,
             extent,
             stroke: (size / 19).clamp(1, 4),
+            ink: 0x00ff_ffff,
         }
     }
 
@@ -2439,7 +2595,7 @@ impl<'a> ToolbarIconPainter<'a> {
             y0,
             x1,
             y1,
-            0x00ffffff,
+            self.ink,
             self.stroke,
         );
     }
@@ -2457,7 +2613,7 @@ impl<'a> ToolbarIconPainter<'a> {
             y0,
             x1,
             y1,
-            0x00ffffff,
+            self.ink,
             thickness,
         );
     }
@@ -2479,7 +2635,7 @@ impl<'a> ToolbarIconPainter<'a> {
             top,
             right - left,
             bottom - top,
-            0x00ffffff,
+            self.ink,
             self.stroke,
         );
     }
@@ -2537,28 +2693,71 @@ impl<'a> ToolbarIconPainter<'a> {
     }
 }
 
-fn draw_shortcut_hints(buffer: &mut [u32], width: u32, height: u32) {
-    let text = "V Select  P Pen  T Text  B Redact  G Crop  K Color  Enter Copy  S Save  Esc Cancel";
-    let size = 13.0;
-    let (text_width, text_height) = measure_text(text, size);
-    let x = 10;
-    let y = i32::try_from(height.saturating_sub(text_height + 16)).unwrap_or_default();
+const SHORTCUT_HINTS: &str =
+    "V Select  P Pen  T Text  B Redact  G Crop  K Color  Enter Copy  S Save  Esc Cancel";
+
+/// Where the shortcut hint bar goes: the bottom-left corner, or the top-left
+/// one when the toolbar (or a full-screen selection) would sit under it.
+/// Returns the bar's x, y, width and height.
+fn hint_bar_rect(
+    text_size: (u32, u32),
+    scale: f64,
+    screen_height: i32,
+    toolbar: (i32, i32, i32, i32),
+) -> (i32, i32, i32, i32) {
+    let margin = scaled_ui_size(10, scale);
+    let padding = scaled_ui_size(5, scale);
+    let bar_width = i32::try_from(text_size.0).unwrap_or(i32::MAX / 4) + padding * 2;
+    let bar_height = i32::try_from(text_size.1).unwrap_or(i32::MAX / 4) + padding * 2;
+    let bottom = (
+        margin - padding,
+        screen_height - bar_height - margin,
+        bar_width,
+        bar_height,
+    );
+    let overlaps = |a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)| {
+        a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
+    };
+    if overlaps(bottom, toolbar) {
+        (bottom.0, margin, bar_width, bar_height)
+    } else {
+        bottom
+    }
+}
+
+fn draw_shortcut_hints(
+    buffer: &mut [u32],
+    width: u32,
+    height: u32,
+    scale: f64,
+    toolbar: (i32, i32, i32, i32),
+) {
+    #[allow(clippy::cast_possible_truncation)]
+    let size = 13.0 * sanitized_scale(scale) as f32;
+    let text_size = measure_text(SHORTCUT_HINTS, size);
+    let (x, y, bar_width, bar_height) = hint_bar_rect(
+        text_size,
+        scale,
+        i32::try_from(height).unwrap_or(i32::MAX),
+        toolbar,
+    );
     fill_rect(
         buffer,
         width,
         height,
-        x - 5,
-        y - 5,
-        i32::try_from(text_width + 10).unwrap_or(i32::MAX),
-        i32::try_from(text_height + 10).unwrap_or(i32::MAX),
+        x,
+        y,
+        bar_width,
+        bar_height,
         0x00_171a22,
     );
+    let padding = scaled_ui_size(5, scale);
     draw_text_bgrx(
         buffer,
         width,
         height,
-        Point::new(x as f32, y as f32),
-        text,
+        Point::new((x + padding) as f32, (y + padding) as f32),
+        SHORTCUT_HINTS,
         Color::WHITE,
         size,
     );
@@ -2571,11 +2770,16 @@ fn draw_tooltip(
     layout: ToolbarLayout,
     button: ToolbarButton,
     text: &str,
+    scale: f64,
 ) {
-    let size = 13.0;
+    #[allow(clippy::cast_possible_truncation)]
+    let size = 13.0 * sanitized_scale(scale) as f32;
     let (text_width, text_height) = measure_text(text, size);
-    let box_width = i32::try_from(text_width + 14).unwrap_or(i32::MAX);
-    let box_height = i32::try_from(text_height + 10).unwrap_or(i32::MAX);
+    let pad_x = scaled_ui_size(7, scale);
+    let pad_y = scaled_ui_size(5, scale);
+    let gap = scaled_ui_size(6, scale);
+    let box_width = i32::try_from(text_width).unwrap_or(i32::MAX / 4) + pad_x * 2;
+    let box_height = i32::try_from(text_height).unwrap_or(i32::MAX / 4) + pad_y * 2;
     let index = ToolbarButton::ALL
         .iter()
         .position(|candidate| *candidate == button)
@@ -2583,9 +2787,9 @@ fn draw_tooltip(
         .unwrap_or_default();
     let button_x = layout.x + (index % layout.columns) * layout.button_size;
     let mut x = button_x + (layout.button_size - box_width) / 2;
-    let mut y = layout.y - box_height - 6;
+    let mut y = layout.y - layout.padding - box_height - gap;
     if y < 0 {
-        y = layout.y + layout.button_size * layout.rows + 6;
+        y = layout.y + layout.button_size * layout.rows + layout.padding + gap;
     }
     x = x.clamp(
         0,
@@ -2618,7 +2822,7 @@ fn draw_tooltip(
         buffer,
         width,
         height,
-        Point::new((x + 7) as f32, (y + 5) as f32),
+        Point::new((x + pad_x) as f32, (y + pad_y) as f32),
         text,
         Color::WHITE,
         size,
@@ -2674,7 +2878,7 @@ fn draw_text_draft(
     );
 }
 
-fn draw_resize_handles(buffer: &mut [u32], width: u32, height: u32, bounds: Bounds) {
+fn draw_resize_handles(buffer: &mut [u32], width: u32, height: u32, bounds: Bounds, radius: i32) {
     let center = bounds.center();
     for point in [
         Point::new(bounds.left(), bounds.top()),
@@ -2692,20 +2896,20 @@ fn draw_resize_handles(buffer: &mut [u32], width: u32, height: u32, bounds: Boun
             buffer,
             width,
             height,
-            x - HANDLE_RADIUS,
-            y - HANDLE_RADIUS,
-            HANDLE_RADIUS * 2 + 1,
-            HANDLE_RADIUS * 2 + 1,
+            x - radius,
+            y - radius,
+            radius * 2 + 1,
+            radius * 2 + 1,
             0x00_ffffff,
         );
         draw_rect(
             buffer,
             width,
             height,
-            x - HANDLE_RADIUS,
-            y - HANDLE_RADIUS,
-            HANDLE_RADIUS * 2,
-            HANDLE_RADIUS * 2,
+            x - radius,
+            y - radius,
+            radius * 2,
+            radius * 2,
             0x00_2d74da,
             1,
         );
@@ -2718,6 +2922,7 @@ fn draw_object_selection(
     height: u32,
     selection: PixelRect,
     local: Bounds,
+    handle_radius: i32,
 ) {
     let bounds = Bounds::new(
         local.left() + selection.x as f32,
@@ -2737,7 +2942,7 @@ fn draw_object_selection(
         0x00_61a0ff,
         1,
     );
-    draw_resize_handles(buffer, width, height, bounds);
+    draw_resize_handles(buffer, width, height, bounds, handle_radius);
 }
 
 fn draw_gesture_preview(
@@ -3424,6 +3629,7 @@ mod tests {
             selected: None,
             manipulation_base: None,
             committed_preview: None,
+            ui_scale: 1.0,
         }
     }
 
@@ -3455,7 +3661,11 @@ mod tests {
     }
 
     /// The previous selection frame: dim everything, then decorate.
-    fn reference_selection_frame(source: &Frame, selection: Option<PixelRect>) -> Vec<u32> {
+    fn reference_selection_frame(
+        source: &Frame,
+        selection: Option<PixelRect>,
+        scale: f64,
+    ) -> Vec<u32> {
         let mut buffer = reference_dimmed(source);
         if let Some(selection) = selection {
             let width = usize::try_from(source.width()).unwrap();
@@ -3475,13 +3685,18 @@ mod tests {
                 selection,
                 0x00ffffff,
             );
-            draw_dimensions(&mut buffer, source.width(), source.height(), selection);
+            draw_dimensions(
+                &mut buffer,
+                source.width(),
+                source.height(),
+                selection,
+                scale,
+            );
         }
         buffer
     }
 
-    #[test]
-    fn incremental_selection_frames_match_full_repaints() {
+    fn assert_incremental_matches(scale: f64) {
         let source = noisy_frame(97, 61);
         let corners = [
             ((10, 10), (40, 30)),
@@ -3500,14 +3715,129 @@ mod tests {
                 PixelRect::between(PixelPoint { x: x0, y: y0 }, PixelPoint { x: x1, y: y1 })
                     .expect("non-empty selection")
             });
-            let content = draw_selection_phase(&mut buffer, &source, selection, state);
+            let content = draw_selection_phase(&mut buffer, &source, selection, state, scale);
             state = BufferState::Selection(content);
             assert_eq!(
                 buffer,
-                reference_selection_frame(&source, selection),
+                reference_selection_frame(&source, selection, scale),
                 "step {step}"
             );
         }
+    }
+
+    #[test]
+    fn incremental_selection_frames_match_full_repaints() {
+        assert_incremental_matches(1.0);
+    }
+
+    #[test]
+    fn incremental_selection_frames_match_full_repaints_on_high_density_displays() {
+        assert_incremental_matches(1.5);
+        assert_incremental_matches(2.0);
+    }
+
+    #[test]
+    fn size_readout_sits_above_the_selection_and_stays_on_screen() {
+        let selection = PixelRect {
+            x: 200,
+            y: 100,
+            width: 300,
+            height: 200,
+        };
+        let label = dimension_label(selection, 7, 1.0, 1920);
+        assert_eq!((label.x, label.y + label.height < selection.y), (200, true));
+
+        // Near the right edge the label slides left instead of leaving the screen.
+        let edge = PixelRect {
+            x: 1900,
+            ..selection
+        };
+        let label = dimension_label(edge, 7, 1.0, 1920);
+        assert_eq!(label.x + label.width, 1920);
+
+        // At the very top there is no room above, so it moves just inside.
+        let top = PixelRect { y: 0, ..selection };
+        let label = dimension_label(top, 7, 1.0, 1920);
+        assert!(label.y >= top.y && label.y < top.y + label.height);
+
+        // Bigger displays get a bigger readout.
+        let large = dimension_label(selection, 7, 2.0, 3840);
+        let small = dimension_label(selection, 7, 1.0, 3840);
+        assert!(large.height > small.height && large.width > small.width);
+    }
+
+    #[test]
+    fn dimension_text_formats_without_allocating() {
+        let mut storage = [0_u8; 24];
+        let rect = PixelRect {
+            x: 0,
+            y: 0,
+            width: u32::MAX,
+            height: u32::MAX,
+        };
+        assert_eq!(dimension_text(&mut storage, rect), "4294967295x4294967295");
+        let small = PixelRect {
+            width: 460,
+            height: 280,
+            ..rect
+        };
+        assert_eq!(dimension_text(&mut storage, small), "460x280");
+    }
+
+    #[test]
+    fn hint_bar_moves_out_from_under_the_toolbar() {
+        let toolbar = ToolbarLayout::for_selection(
+            PixelRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            1920,
+            1080,
+            1.5,
+        );
+        assert!(toolbar.y + toolbar.button_size * toolbar.rows > 1000);
+        let (_, y, _, _) = hint_bar_rect((480, 18), 1.5, 1080, toolbar.background());
+        assert!(y < 100, "a full-screen selection pushes the bar to the top");
+        let (_, y, _, height) = hint_bar_rect((480, 18), 1.5, 1080, (500, 200, 400, 100));
+        assert!(
+            y + height <= 1080 && y > 900,
+            "otherwise it stays at the bottom"
+        );
+    }
+
+    #[test]
+    fn handles_scale_with_the_display() {
+        let mut editor = test_editor();
+        assert_eq!(editor.handle_radius(), HANDLE_RADIUS);
+        editor.ui_scale = 2.0;
+        assert_eq!(editor.handle_radius(), HANDLE_RADIUS * 2);
+        assert!((editor.hit_radius() - HANDLE_HIT_RADIUS * 2.0).abs() < f32::EPSILON);
+        editor.ui_scale = f64::NAN;
+        assert_eq!(editor.handle_radius(), HANDLE_RADIUS);
+    }
+
+    #[test]
+    fn unavailable_history_buttons_are_drawn_dimmed() {
+        let mut editor = test_editor();
+        let paint = |editor: &Editor| {
+            let mut buffer = vec![0_u32; 48 * 48];
+            draw_toolbar_icon(&mut buffer, 48, 48, ToolbarButton::Undo, 8, 8, 32, editor);
+            buffer
+        };
+        let disabled = paint(&editor);
+        let brightest = |buffer: &[u32]| buffer.iter().map(|pixel| pixel & 0xff).max().unwrap_or(0);
+        assert!(brightest(&disabled) < 0xff);
+        editor.document.add(
+            Annotation::line(
+                Point::new(0.0, 0.0),
+                Point::new(3.0, 3.0),
+                StrokeStyle::default(),
+            )
+            .expect("line"),
+        );
+        assert_eq!(brightest(&paint(&editor)), 0xff);
     }
 
     #[test]
