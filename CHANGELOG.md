@@ -4,6 +4,14 @@ All notable user-visible changes to RustShot are recorded here. RustShot follows
 versioning for the desktop application and its persisted configuration, not for the unpublished
 internal Rust library crate.
 
+## [Unreleased]
+
+### Changed
+
+- The region overlay repaints only the area that changed while you drag a selection, and skips
+  dimming pixels the editor immediately covers. Selection drag frames take about a third of the
+  time at 4K.
+
 ## [1.0.1] - 2026-11-06
 
 ### Fixed
