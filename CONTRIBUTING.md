@@ -24,6 +24,8 @@ private screenshots, unreviewed diagnostic data, signing credentials, or private
 
 Security vulnerabilities follow the private reporting process in [SECURITY.md](SECURITY.md).
 
+Before a release, run the checklist in [docs/windows-smoke-test.md](docs/windows-smoke-test.md).
+
 ## Manual paste smoke test (Windows, about 5 minutes)
 
 CI cannot paste into real apps, so check this on a real Windows desktop before a release that

@@ -44,6 +44,17 @@ These changes are on `main` and ship with the next release:
 - Faster PNG saving, faster release builds overall, and less repainting while dragging a selection.
 - A lighter editor: drawing, previews, dragging, typing and hovering repaint only the pixels that
   changed, so each editor frame does far less work, especially on 4K screens.
+- Faster copying: copy shares the image instead of copying it, compresses the clipboard PNG in
+  parallel, and converts the bitmap on several threads. On a 3840x2160 screenshot under Wine, the
+  editor export, bitmap and PNG together went from about 53 ms to 16 ms. Since then the clipboard
+  PNG uses fdeflate bands, which under Wine were 1.9x faster than the old path on 2 cores and 4.5x
+  on 8; on 1 core the copy keeps the old path.
+- Cheaper selection repaints: dragging or moving a region repaints only what changed, and on CPUs
+  with AVX2 the overlay dims and copies screen rows with AVX2 code (same pixels).
+- Pin to screen (`F` or the last toolbar button), with a tray item to close all pins and an optional
+  shortcut that pins the image on the clipboard.
+- English and Português (Brasil), chosen from the Windows language or in Settings.
+- With Select and nothing selected, the arrow keys move the captured region.
 
 See the [changelog](CHANGELOG.md) for details.
 

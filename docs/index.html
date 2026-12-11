@@ -308,6 +308,31 @@
                 preferences change. The first Settings save keeps a backup copy.
               </p>
             </li>
+            <li class="news-card" data-reveal>
+              <span class="news-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 17v5M8 3h8l-1 7 3 3H6l3-3-1-7Z"/></svg></span>
+              <h3>Pin to screen</h3>
+              <p>
+                Press <strong>F</strong> in the editor, or use the last toolbar button, to keep the
+                image, annotations included, floating above your windows. Drag to move, use the
+                wheel to zoom, and <strong>Ctrl</strong> + wheel for opacity. Zoomed pins are
+                smoothed, and new pins start with the opacity you last chose.
+                <strong>Close all pins</strong> appears in the tray menu while a pin is open, and an
+                optional shortcut can pin the image on the clipboard.
+              </p>
+            </li>
+            <li class="news-card" data-reveal data-delay="1">
+              <span class="news-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="8" y="3" width="8" height="4" rx="1"/><path d="M8 5H6v16h12V5h-2"/></svg></span>
+              <h3>Faster copying</h3>
+              <p>
+                Copy now shares the image instead of copying it, compresses the clipboard PNG in
+                parallel, and converts the bitmap on several threads. On a 3840x2160 screenshot
+                under Wine, the editor export, bitmap and PNG together went from about 53 ms to
+                16 ms. The clipboard PNG now uses fdeflate bands, which under Wine were 1.9x faster
+                than the old path on 2 cores and 4.5x on 8; with one core the copy keeps the old
+                path. The overlay also dims and copies screen rows with AVX2 code on CPUs that
+                support it, with the same pixels.
+              </p>
+            </li>
           </ul>
         </div>
       </section>
