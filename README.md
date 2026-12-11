@@ -157,9 +157,10 @@ rests. A new pin starts with the opacity you last chose on any pin (kept until R
 
 **Close all pins** appears in the tray menu while at least one pin is open.
 
-**Pin the clipboard image** with an optional global shortcut, off by default. Set
-`pin_clipboard_shortcut` in `config.toml` (for example `pin_clipboard_shortcut = "Ctrl+Shift+F9"`;
-the Settings window has no field for it yet). It pins the bitmap on the clipboard, from RustShot or
+**Pin the clipboard image** with an optional global shortcut, off by default. Set it in
+Settings > Keyboard shortcuts > **Pin clipboard image** (press the keys, or use **Clear** to turn it
+off), or set `pin_clipboard_shortcut` in `config.toml` (for example
+`pin_clipboard_shortcut = "Ctrl+Shift+F9"`). It pins the bitmap on the clipboard, from RustShot or
 any other program, at the mouse pointer. The key is left out of `config.toml` while it is unset.
 
 Secure redaction is flattened into opaque black pixels in the exported image. Pixelation is also
