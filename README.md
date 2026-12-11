@@ -125,6 +125,7 @@ Supported settings include:
 - PNG compression and JPEG quality;
 - automatic region copy and save;
 - window snapping in the region selector (on by default);
+- letting the region selector cover all displays so one selection can span monitors (off by default);
 - optionally copying screenshots as a file too (a checkbox in Settings, `clipboard_include_file` in
   `config.toml`, off by default);
 - launch at Windows startup (off by default);

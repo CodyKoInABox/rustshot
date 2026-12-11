@@ -74,6 +74,11 @@ pub struct Config {
     /// read the file.
     #[serde(skip_serializing_if = "is_true")]
     pub snap_to_windows: bool,
+    /// Let the region selector cover every display at once, so one selection can span monitors.
+    /// Off by default: the selector then covers only the monitor under the cursor, which keeps
+    /// the frozen screenshot (and its memory) as small as possible. Omitted while off.
+    #[serde(skip_serializing_if = "is_false")]
+    pub region_all_displays: bool,
     /// Tool restored when the next region editor opens.
     pub last_editor_tool: EditorTool,
     /// Opaque annotation color restored by the region editor.
@@ -275,6 +280,7 @@ impl Default for Config {
             region_autosave: false,
             clipboard_include_file: false,
             snap_to_windows: true,
+            region_all_displays: false,
             last_editor_tool: EditorTool::default(),
             editor_color: RgbColor::default(),
             editor_stroke_width: 1,
@@ -905,6 +911,7 @@ mod tests {
             region_autosave: true,
             clipboard_include_file: true,
             snap_to_windows: false,
+            region_all_displays: true,
             last_editor_tool: EditorTool::Callout,
             editor_color: RgbColor::new(12, 34, 56),
             editor_stroke_width: 3,
@@ -974,6 +981,25 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn region_across_all_displays_is_off_by_default_and_only_written_when_on() {
+        assert!(!Config::default().region_all_displays);
+        let serialized = toml::to_string_pretty(&Config::default()).expect("serializes");
+        assert!(!serialized.contains("region_all_displays"), "{serialized}");
+
+        let mut config = Config::default();
+        config.region_all_displays = true;
+        let serialized = toml::to_string_pretty(&config).expect("serializes");
+        assert!(
+            serialized.contains("region_all_displays = true"),
+            "{serialized}"
+        );
+        let decoded: Config = toml::from_str(&serialized).expect("deserializes");
+        assert!(decoded.region_all_displays);
+        let decoded: Config = toml::from_str("").expect("empty file uses defaults");
+        assert!(!decoded.region_all_displays);
     }
 
     #[test]
