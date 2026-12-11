@@ -46,10 +46,10 @@ use windows::{
                 GWL_EXSTYLE, HMENU, HTCAPTION, IDC_SIZEALL, LWA_ALPHA, MF_CHECKED, MF_GRAYED,
                 MF_POPUP, MF_SEPARATOR, MF_STRING, MINMAXINFO, SWP_NOACTIVATE, SWP_NOZORDER,
                 SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CLOSE, WM_COMMAND,
-                WM_CONTEXTMENU, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_MOUSEWHEEL,
-                WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP,
-                WM_NULL, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
-                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+                WM_CONTEXTMENU, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
+                WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCRBUTTONDOWN,
+                WM_NCRBUTTONUP, WM_NULL, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
+                WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
             },
         },
     },
@@ -702,6 +702,9 @@ unsafe extern "system" fn pin_window_proc(
             return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
         }
         WM_ERASEBKGND => return LRESULT(1),
+        // Dragged onto a monitor with another scale: the pin keeps its pixel size (100% is one
+        // image pixel per screen pixel), so the suggested rectangle is ignored.
+        WM_DPICHANGED => return LRESULT(0),
         WM_NCHITTEST => return LRESULT(HTCAPTION as isize),
         WM_SETCURSOR => {
             // SAFETY: loading and setting a stock cursor.
