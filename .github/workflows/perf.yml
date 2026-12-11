@@ -48,6 +48,8 @@ jobs:
             'screenshot-like content. Shared runners are noisy; compare trends, not single runs.',
             ''
           )
-          $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
-          ./target/release/examples/perf_bench.exe --quick --markdown |
-            Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          $results = ./target/release/examples/perf_bench.exe --quick --markdown
+          if ($LASTEXITCODE -ne 0) { throw "perf_bench failed with exit code $LASTEXITCODE" }
+          ($summary + $results) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          # Also print to the log, which is easier to fetch than the job summary.
+          $summary + $results
