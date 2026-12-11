@@ -25,7 +25,7 @@ static LOG_LOCK: Mutex<()> = Mutex::new(());
 pub fn initialize() {
     let _guard = LOG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     if let Err(error) = initialize_inner() {
-        eprintln!("Rustshot could not initialize diagnostics: {error}");
+        eprintln!("RustShot could not initialize diagnostics: {error}");
     }
 }
 
@@ -34,7 +34,7 @@ fn initialize_inner() -> io::Result<()> {
     let log_path = prepare_log(&directory)?;
     append_line(
         &log_path,
-        &format!("started Rustshot {}", env!("CARGO_PKG_VERSION")),
+        &format!("started RustShot {}", env!("CARGO_PKG_VERSION")),
     )
 }
 
@@ -114,7 +114,7 @@ fn report_text(config: &Config, log_path: &std::path::Path, recent_log: &str) ->
     } else {
         "release"
     };
-    let _ = writeln!(report, "Rustshot diagnostics");
+    let _ = writeln!(report, "RustShot diagnostics");
     let _ = writeln!(report, "====================");
     let _ = writeln!(report, "Version: {}", env!("CARGO_PKG_VERSION"));
     let _ = writeln!(
@@ -150,6 +150,7 @@ fn report_text(config: &Config, log_path: &std::path::Path, recent_log: &str) ->
     let _ = writeln!(report, "Include cursor: {}", config.include_cursor);
     let _ = writeln!(report, "Region auto-copy: {}", config.region_auto_copy);
     let _ = writeln!(report, "Region autosave: {}", config.region_autosave);
+    let _ = writeln!(report, "Tray left click: {:?}", config.tray_left_click);
     let _ = writeln!(report);
     let _ = writeln!(report, "Recent diagnostic log");
     let _ = writeln!(report, "---------------------");
