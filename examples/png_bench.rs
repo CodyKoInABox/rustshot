@@ -12,7 +12,7 @@ use png::{BitDepth, ColorType, Compression, Encoder, Filter};
 use rustshot::{
     encode::encode_clipboard_png,
     frame::{Frame, PhysicalPoint},
-    png_parallel::{encode_png, Filtering, Pixels, Settings},
+    png_parallel::{encode_png, Compression as BandCompression, Filtering, Pixels, Settings},
 };
 
 type Config<'a> = (String, Box<dyn Fn() -> Vec<u8> + 'a>);
@@ -93,6 +93,14 @@ fn main() {
                 Box::new(|| old_clipboard_png(&rgba, width, height)),
             ),
             (
+                "clipboard-new-t1".into(),
+                Box::new(|| encode_clipboard_png(&frame, 1)),
+            ),
+            (
+                "clipboard-new-t2".into(),
+                Box::new(|| encode_clipboard_png(&frame, 2)),
+            ),
+            (
                 "clipboard-new-t4".into(),
                 Box::new(|| encode_clipboard_png(&frame, 4)),
             ),
@@ -101,18 +109,17 @@ fn main() {
                 Box::new(|| encode_clipboard_png(&frame, 8)),
             ),
         ];
-        for (level, filtering, threads) in [
-            (6_u8, Filtering::Adaptive, 8_usize),
-            (1, Filtering::Sub, 1),
-            (1, Filtering::Sub, 4),
-            (1, Filtering::Sub, 8),
-            (1, Filtering::Adaptive, 1),
-            (1, Filtering::Adaptive, 2),
-            (1, Filtering::Adaptive, 4),
-            (1, Filtering::Adaptive, 8),
-            (1, Filtering::Sub, 2),
-            (2, Filtering::Sub, 8),
-            (3, Filtering::Sub, 8),
+        for (compression, filtering, threads) in [
+            (BandCompression::Zlib(6), Filtering::Adaptive, 8_usize),
+            (BandCompression::Zlib(1), Filtering::Sub, 1),
+            (BandCompression::Zlib(1), Filtering::Sub, 2),
+            (BandCompression::Zlib(1), Filtering::Sub, 4),
+            (BandCompression::Zlib(1), Filtering::Sub, 8),
+            (BandCompression::Fdeflate, Filtering::Sub, 1),
+            (BandCompression::Fdeflate, Filtering::Sub, 2),
+            (BandCompression::Fdeflate, Filtering::Sub, 4),
+            (BandCompression::Fdeflate, Filtering::Sub, 8),
+            (BandCompression::Zlib(1), Filtering::Adaptive, 4),
         ] {
             let rgba = &rgba;
             let tag = if filtering == Filtering::Sub {
@@ -120,15 +127,19 @@ fn main() {
             } else {
                 "adp"
             };
+            let name = match compression {
+                BandCompression::Zlib(level) => format!("band-L{level}"),
+                BandCompression::Fdeflate => "band-fdef".to_string(),
+            };
             configs.push((
-                format!("band-L{level}-{tag}-t{threads}"),
+                format!("{name}-{tag}-t{threads}"),
                 Box::new(move || {
                     encode_png(
                         width,
                         height,
                         Pixels::OpaqueRgba(rgba),
                         Settings {
-                            level,
+                            compression,
                             threads,
                             filtering,
                         },
@@ -148,7 +159,7 @@ fn main() {
             height,
             Pixels::OpaqueRgba(&rgba),
             Settings {
-                level: 1,
+                compression: BandCompression::Fdeflate,
                 threads: 4,
                 filtering: Filtering::Sub,
             },

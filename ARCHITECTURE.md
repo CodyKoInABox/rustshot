@@ -57,8 +57,11 @@ captured pixels and clipboard contents are never logged.
 - `encode`: PNG/JPEG encoding and collision-safe, atomic output writes.
 - `png_parallel`: the default and best PNG writer. It filters and deflates bands of rows on
   several threads, ends each band with a sync flush, and joins them into a single zlib stream
-  (Adler-32 combined), so the output is a standard PNG. The clipboard PNG uses the same writer at zlib level 1 with the Sub filter, and
-  Fast mode still uses the png crate's fdeflate path.
+  (Adler-32 combined), so the output is a standard PNG. Bands can also be compressed with fdeflate
+  (`Compression::Fdeflate`): its header and checksum are cut off, the final-block flag is cleared
+  and an empty stored block is appended, which is the same marker a sync flush leaves. The
+  clipboard PNG uses the Sub filter with fdeflate bands, or the png crate's own fdeflate mode when only
+  one thread is available. Fast mode still uses the png crate's fdeflate path.
 - `platform/windows/capture`: monitor and virtual-desktop capture.
 - `snap`: platform-independent window snapping. It clips a z-ordered window list to the captured
   frame, answers "topmost window under this point", and tracks the hover/click/drag state.
