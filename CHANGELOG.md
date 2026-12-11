@@ -8,6 +8,11 @@ internal Rust library crate.
 
 ### Added
 
+- **Selections across monitors** (opt-in). Turn on **Region selector covers all displays** in Settings
+  (`region_all_displays = true` in `config.toml`, omitted while off) and the region selector covers
+  the whole virtual desktop, so one selection can span monitors, including monitors with negative
+  coordinates or a different scale. Off by default: it freezes every display instead of one, which
+  uses more memory.
 - **Repeat last region**: an optional global shortcut (off by default; set it in Settings under
   Keyboard shortcuts) and a tray menu item that capture the last selected region again with no
   overlay, then copy and/or autosave like a normal region capture. The region is remembered in
@@ -110,6 +115,9 @@ internal Rust library crate.
 
 ### Fixed
 
+- The region overlay now keeps its window exactly over the captured pixels when Windows rescales or
+  moves it because of a DPI change (a monitor with a different scale), instead of letting the
+  selection drift from the screenshot.
 - A drawing helper no longer panics when asked to fill a rectangle that lies entirely off the
   right edge of the screen.
 - On high-DPI displays the editor's resize handles, their hit areas, the tooltips and the
