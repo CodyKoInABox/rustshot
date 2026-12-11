@@ -11,6 +11,7 @@ use rustshot::{
     config::{EditorTool, RgbColor},
     frame::{Frame, PhysicalPoint, PhysicalRect},
     raster,
+    snap::{SnapState, SnapTargets},
 };
 use softbuffer::{Context, Surface};
 use windows::Win32::{
@@ -100,6 +101,8 @@ pub struct Overlay {
     /// Set when only a selection-phase pointer move requested the redraw, so
     /// presenting just the changed area is enough.
     damage_only: bool,
+    /// Window snapping: the windows captured when the overlay opened plus hover/click state.
+    snap: SnapState,
 }
 
 impl Overlay {
@@ -108,6 +111,7 @@ impl Overlay {
         source: Frame,
         preferences: EditorPreferences,
         finish_after_selection: bool,
+        snap: SnapTargets,
     ) -> Result<Self> {
         let origin = source.origin();
         let attributes = Window::default_attributes()
@@ -153,6 +157,7 @@ impl Overlay {
             hovered_button: None,
             buffer_state: BufferState::Unknown,
             damage_only: false,
+            snap: SnapState::new(snap),
         })
     }
 
@@ -220,12 +225,17 @@ impl Overlay {
                 self.update_pointer_cursor();
                 let interaction_changed = if self.editor.is_some() {
                     self.update_gesture()
-                } else if self.selection_anchor.is_some() {
-                    let changed = self.selection_cursor != Some(self.cursor);
+                } else if let Some(anchor) = self.selection_anchor {
+                    let mut changed = self.selection_cursor != Some(self.cursor);
                     self.selection_cursor = Some(self.cursor);
+                    // Moving past the click slop turns a window click into a free drag.
+                    changed |= self
+                        .snap
+                        .pointer_moved((self.cursor.x, self.cursor.y), Some((anchor.x, anchor.y)));
                     changed
                 } else {
-                    false
+                    self.snap
+                        .pointer_moved((self.cursor.x, self.cursor.y), None)
                 };
                 let changed = interaction_changed || previous_hover != self.hovered_button;
                 if changed {
@@ -308,6 +318,7 @@ impl Overlay {
             ElementState::Pressed => {
                 self.selection_anchor = Some(self.cursor);
                 self.selection_cursor = Some(self.cursor);
+                self.snap.pressed();
                 self.window.request_redraw();
                 OverlayOutcome::None
             }
@@ -315,7 +326,17 @@ impl Overlay {
                 let Some(anchor) = self.selection_anchor.take() else {
                     return OverlayOutcome::None;
                 };
-                let Some(selection) = PixelRect::between(anchor, self.cursor) else {
+                // A click (no real drag) on a highlighted window selects that window.
+                let selection = match self.snap.released() {
+                    Some(window) => Some(PixelRect {
+                        x: window.x,
+                        y: window.y,
+                        width: window.width,
+                        height: window.height,
+                    }),
+                    None => PixelRect::between(anchor, self.cursor),
+                };
+                let Some(selection) = selection else {
                     self.selection_cursor = None;
                     self.window.request_redraw();
                     return OverlayOutcome::None;
@@ -344,6 +365,21 @@ impl Overlay {
                 }
             }
         }
+    }
+
+    /// What the selection phase shows: the window about to be snapped to, or the free drag.
+    fn pending_selection(&self) -> Option<PixelRect> {
+        if let Some(window) = self.snap.highlighted(self.selection_anchor.is_some()) {
+            return Some(PixelRect {
+                x: window.x,
+                y: window.y,
+                width: window.width,
+                height: window.height,
+            });
+        }
+        self.selection_anchor
+            .zip(self.selection_cursor)
+            .and_then(|(anchor, cursor)| PixelRect::between(anchor, cursor))
     }
 
     fn crop_source(&self, selection: PixelRect) -> Result<Frame> {
@@ -782,6 +818,7 @@ impl Overlay {
             )
             .map_err(|error| anyhow::anyhow!("could not resize the overlay surface: {error}"))?;
 
+        let pending = self.pending_selection();
         let mut buffer = self
             .surface
             .buffer_mut()
@@ -879,10 +916,7 @@ impl Overlay {
                 );
             }
         } else {
-            let selection = self
-                .selection_anchor
-                .zip(self.selection_cursor)
-                .and_then(|(anchor, cursor)| PixelRect::between(anchor, cursor));
+            let selection = pending;
             let content = draw_selection_phase(
                 &mut buffer,
                 &self.source,
