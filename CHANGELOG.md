@@ -42,6 +42,9 @@ internal Rust library crate.
 - Release builds use fat link-time optimization and speed-optimized code generation. Annotation
   flattening is about 3x faster, JPEG encoding about 2x, and PNG encoding up to 2.5x, for a ~3%
   larger executable.
+- The region overlay repaints only the area that changed while you drag a selection, and skips
+  dimming pixels the editor immediately covers. Selection drag frames take about a third of the
+  time at 4K.
 - Including the mouse pointer in a capture (on by default) no longer copies the whole screen
   through a GDI bitmap twice; only the pixels under the pointer are touched, which takes the
   pointer step from tens of milliseconds to well under one at 4K.

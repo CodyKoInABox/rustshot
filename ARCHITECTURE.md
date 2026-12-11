@@ -97,3 +97,8 @@ mutate the preview object in place, so idle movement and dragging do not clone t
 
 System glyph rasterization is cached in a bounded 2,048-entry cache. Capture, encoding, and printer
 work stay off the event loop, while the overlay uses a software buffer sized to the active monitor.
+Softbuffer keeps that buffer between presents, so while a selection is dragged the overlay restores
+only the previous selection and label area to the dimmed source and presents just the changed
+rectangle. Editor frames repaint fully but skip dimming the area the committed frame covers. The
+pixel kernels live in the platform-independent `raster` module; `examples/perf_bench.rs` measures
+them headlessly.
