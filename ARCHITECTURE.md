@@ -79,7 +79,7 @@ captured pixels and clipboard contents are never logged.
   UI thread. The pin owns its pixels as a single top-down 32-bit DIB section (no second copy of the
   frame) and GDI paints from it with `BitBlt` at 100% and `StretchBlt` otherwise: nearest while
   enlarging or while the wheel is turning, halftone once it rests (a one-shot 150 ms timer that is
-  killed again; nothing else ever runs while a pin is idle). The window is in physical pixels, so
+  killed again; nothing else ever runs while a pin is idle). The first smooth repaint after that rest keeps a copy of what it drew in a second DIB, and later repaints copy it with BitBlt; the copy is dropped on any zoom change and is not made above 64 MiB, so at most one extra scaled buffer exists per zoomed pin. The window is in physical pixels, so
   it appears at the capture's size and place under PerMonitorV2, and 100% is one image pixel per
   screen pixel (`WM_DPICHANGED` is ignored, so a pin dragged to a monitor with another scale
   keeps its pixel size). Hit testing answers `HTCAPTION`, so Windows runs the drag, and a double click

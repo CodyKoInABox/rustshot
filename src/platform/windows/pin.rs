@@ -30,9 +30,9 @@ use windows::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{
             BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
-            EndPaint, InvalidateRect, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
-            BITMAPINFO, BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, HALFTONE, HBITMAP, HDC, HGDIOBJ,
-            PAINTSTRUCT, SRCCOPY,
+            EndPaint, InvalidateRect, RestoreDC, SaveDC, SelectClipRgn, SelectObject,
+            SetBrushOrgEx, SetStretchBltMode, StretchBlt, BITMAPINFO, BI_RGB, COLORONCOLOR,
+            DIB_RGB_COLORS, HALFTONE, HBITMAP, HDC, HGDIOBJ, PAINTSTRUCT, SRCCOPY,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
@@ -91,6 +91,10 @@ const OPACITY_STEP: u8 = 5;
 const QUALITY_TIMER: usize = 1;
 /// How long the wheel must rest before the smooth filter repaints.
 const QUALITY_DELAY_MS: u32 = 150;
+
+/// Largest smoothed copy kept per pin, in bytes. Above it (very high zoom of a large
+/// image) the pin stretches on every repaint instead, as it did before the cache.
+const MAX_CACHE_BYTES: usize = 64 << 20;
 
 const MK_CONTROL: usize = 0x0008;
 const WHEEL_DELTA: f64 = 120.0;
@@ -202,7 +206,14 @@ impl Pixels {
     fn from_frame(frame: &Frame) -> Result<Self> {
         let width = i32::try_from(frame.width()).context("image is too wide to pin")?;
         let height = i32::try_from(frame.height()).context("image is too tall to pin")?;
-        let len = frame.rgba().len();
+        let mut pixels = Self::blank(width, height)?;
+        rgba_to_bgrx(frame.rgba(), pixels.bytes_mut());
+        Ok(pixels)
+    }
+
+    /// An uninitialized top-down 32-bit bitmap of this size, selected into its own memory DC.
+    fn blank(width: i32, height: i32) -> Result<Self> {
+        let len = usize::try_from(width).unwrap_or(0) * usize::try_from(height).unwrap_or(0) * 4;
         let mut info = BITMAPINFO::default();
         info.bmiHeader.biSize =
             u32::try_from(size_of_val(&info.bmiHeader)).expect("BITMAPINFOHEADER size fits u32");
@@ -238,15 +249,13 @@ impl Pixels {
         };
         // SAFETY: both handles are valid and the bitmap is selected into no other DC.
         let previous = unsafe { SelectObject(dc, HGDIOBJ(bitmap.0)) };
-        let mut pixels = Self {
+        Ok(Self {
             dc,
             bitmap,
             previous,
             bits,
             len,
-        };
-        rgba_to_bgrx(frame.rgba(), pixels.bytes_mut());
-        Ok(pixels)
+        })
     }
 
     fn bytes(&self) -> &[u8] {
@@ -284,6 +293,9 @@ struct Pin {
     /// Whether the smooth filter may be used for a shrunken image. False
     /// while the wheel is still turning.
     smooth: Cell<bool>,
+    /// The image smoothed to the current zoom, built once the wheel rests, so later
+    /// repaints only copy it. Dropped when the zoom changes.
+    cache: RefCell<Option<Pixels>>,
     host: Rc<PinHost>,
 }
 
@@ -306,6 +318,7 @@ pub fn pin_frame(frame: &Frame, host: Rc<PinHost>) -> Result<isize> {
         zoom: Cell::new(1.0),
         opacity: Cell::new(LAST_OPACITY.with(Cell::get)),
         smooth: Cell::new(true),
+        cache: RefCell::new(None),
         host,
     });
     let (width, height) = view::window_size(pin.width, pin.height, 1.0);
@@ -461,6 +474,7 @@ impl Pin {
         let (x, y) = view::anchored_origin(rect.left, rect.top, old, new, anchor);
         self.zoom.set(zoom);
         self.smooth.set(false);
+        self.cache.borrow_mut().take();
         // SAFETY: `hwnd` is this pin's live window.
         unsafe {
             let _ = SetWindowPos(
@@ -581,6 +595,44 @@ impl Pin {
         self.set_zoom(hwnd, zoom, None);
     }
 
+    /// Copies the cached smoothed image if there is one of this size. Returns false otherwise.
+    fn blit_cached(&self, hdc: HDC, width: i32, height: i32) -> bool {
+        let cache = self.cache.borrow();
+        let Some(cached) = cache.as_ref() else {
+            return false;
+        };
+        if cached.len
+            != usize::try_from(width).unwrap_or(0) * usize::try_from(height).unwrap_or(0) * 4
+        {
+            return false;
+        }
+        // SAFETY: both DCs are valid; the cached bitmap is exactly width x height.
+        unsafe {
+            let _ = BitBlt(hdc, 0, 0, width, height, Some(cached.dc), 0, 0, SRCCOPY);
+        }
+        true
+    }
+
+    /// Keeps a copy of the smoothed image just painted on the given DC. Skipped above the size
+    /// cap; failure only means later repaints stretch as before.
+    fn store_painted(&self, hdc: HDC, width: i32, height: i32) {
+        if self.cache.borrow().is_some() {
+            return;
+        }
+        let bytes = usize::try_from(width).unwrap_or(0) * usize::try_from(height).unwrap_or(0) * 4;
+        if width <= 0 || height <= 0 || bytes > MAX_CACHE_BYTES {
+            return;
+        }
+        let Ok(cached) = Pixels::blank(width, height) else {
+            return;
+        };
+        // SAFETY: both DCs are valid and the target is exactly width x height.
+        unsafe {
+            let _ = BitBlt(cached.dc, 0, 0, width, height, Some(hdc), 0, 0, SRCCOPY);
+        }
+        *self.cache.borrow_mut() = Some(cached);
+    }
+
     fn paint(&self, hwnd: HWND) {
         let mut paint = PAINTSTRUCT::default();
         // SAFETY: BeginPaint and EndPaint bracket all drawing on a live window.
@@ -593,6 +645,7 @@ impl Pin {
                 i32::try_from(self.width).unwrap_or(i32::MAX),
                 i32::try_from(self.height).unwrap_or(i32::MAX),
             );
+            let mut cached = false;
             if width == image_width && height == image_height {
                 let _ = BitBlt(
                     hdc,
@@ -606,14 +659,47 @@ impl Pin {
                     SRCCOPY,
                 );
             } else {
-                // Any zoom other than 100% is smoothed: enlarging at once, shrinking once the
-                // wheel rests (while it turns, the cheaper nearest-neighbor filter keeps up).
+                // Any zoom other than 100% is smoothed once the wheel rests (while it turns,
+                // the cheaper nearest-neighbor filter keeps up). The smoothed result is kept,
+                // so later repaints only copy it.
                 let zoom = self.zoom.get();
                 let smooth = (zoom - 1.0).abs() > f64::EPSILON && self.smooth.get();
-                SetStretchBltMode(hdc, if smooth { HALFTONE } else { COLORONCOLOR });
-                if smooth {
-                    let _ = SetBrushOrgEx(hdc, 0, 0, None);
+                cached = smooth && self.blit_cached(hdc, width, height);
+                if !cached {
+                    SetStretchBltMode(hdc, if smooth { HALFTONE } else { COLORONCOLOR });
+                    if smooth {
+                        let _ = SetBrushOrgEx(hdc, 0, 0, None);
+                    }
+                    let _ = StretchBlt(
+                        hdc,
+                        0,
+                        0,
+                        width,
+                        height,
+                        Some(self.pixels.dc),
+                        0,
+                        0,
+                        image_width,
+                        image_height,
+                        SRCCOPY,
+                    );
                 }
+            }
+            // Keep exactly what the first smooth repaint at a zoom drew, so later repaints
+            // show the same pixels. A partial repaint only redraws part of the window, so the
+            // clip is lifted and the whole client is drawn smoothly before it is copied.
+            if width != image_width
+                && (self.zoom.get() - 1.0).abs() > f64::EPSILON
+                && self.smooth.get()
+                && !cached
+                && usize::try_from(width).unwrap_or(0) * usize::try_from(height).unwrap_or(0) * 4
+                    <= MAX_CACHE_BYTES
+            {
+                // SAFETY: the paint DC is valid until EndPaint; the clip is restored after.
+                let saved = SaveDC(hdc);
+                let _ = SelectClipRgn(hdc, None);
+                SetStretchBltMode(hdc, HALFTONE);
+                let _ = SetBrushOrgEx(hdc, 0, 0, None);
                 let _ = StretchBlt(
                     hdc,
                     0,
@@ -627,6 +713,10 @@ impl Pin {
                     image_height,
                     SRCCOPY,
                 );
+                self.store_painted(hdc, width, height);
+                if saved != 0 {
+                    let _ = RestoreDC(hdc, saved);
+                }
             }
             let _ = EndPaint(hwnd, &paint);
         }

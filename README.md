@@ -153,7 +153,7 @@ it sits there: no timer, no thread, no repaint. Copy and Save As use the origina
 Zoomed pins are smoothed: above or below 100% the image is drawn with Windows' halftone filter,
 which softens enlarged pixels and averages shrunken ones. At 100% the pixels are copied exactly.
 While the wheel is still turning the pin uses a faster filter and redraws smoothly once the wheel
-rests. A new pin starts with the opacity you last chose on any pin (kept until RustShot exits).
+rests, and keeps that smoothed image until the zoom changes, so later repaints are cheap. A new pin starts with the opacity you last chose on any pin (kept until RustShot exits).
 
 **Close all pins** appears in the tray menu while at least one pin is open.
 
