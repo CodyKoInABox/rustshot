@@ -20,6 +20,9 @@ internal Rust library crate.
   fields are tied to their labels (checked by tests), screen readers are told when a shortcut
   field or the shortcut hint changes, and the Reset, Clear, Browse, Restore defaults buttons and
   shortcut fields have hover text.
+- **The region can be resized while editing.** The Select tool (and the Crop tool) now show
+  resize handles on the capture region; drag a corner or edge to grow or shrink it, with a live
+  size readout. Region changes go through undo and redo in order with your annotations.
 - **Selections across monitors** (opt-in). Turn on **Region selector covers all displays** in Settings
   (`region_all_displays = true` in `config.toml`, omitted while off) and the region selector covers
   the whole virtual desktop, so one selection can span monitors, including monitors with negative
