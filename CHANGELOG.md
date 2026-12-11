@@ -24,6 +24,9 @@ internal Rust library crate.
   to the executable (1.3%).
 
 ### Performance
+- Smaller executable: the tray menu labels are now set in one loop, the language setting is
+  read and written by hand instead of with serde derives, and placeholder filling is simpler.
+  No behavior change.
 
 - **Cheaper selection repaints.** The overlay's dim and copy row kernels have an AVX2 build, chosen
   at run time (the baseline x86-64 build had no 32-bit vector multiply, so dimming ran scalar). The

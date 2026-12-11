@@ -81,6 +81,17 @@ static MENU_AUTO_SAVE_ON: AtomicBool = AtomicBool::new(false);
 static MENU_ON_LEFT_CLICK: AtomicBool = AtomicBool::new(false);
 
 /// Menu items whose text or state changes after the tray icon is created.
+/// Sets a tray item's label out of line, so the label-setting code is not inlined at every item.
+#[inline(never)]
+fn set_icon_text(item: &IconMenuItem, text: &str) {
+    item.set_text(text);
+}
+
+#[inline(never)]
+fn set_check_text(item: &CheckMenuItem, text: &str) {
+    item.set_text(text);
+}
+
 struct TrayMenuItems {
     region: IconMenuItem,
     fullscreen: IconMenuItem,
@@ -578,25 +589,37 @@ impl RustshotApp {
         }
         TRAY_MENU.with(|menu| {
             if let Some(items) = menu.borrow().as_ref() {
-                items.region.set_text(menu_label(
-                    tr(Msg::MenuRegion),
-                    &self.config.region_shortcut,
-                ));
-                items.fullscreen.set_text(menu_label(
-                    tr(Msg::MenuFullscreen),
-                    &self.config.fullscreen_shortcut,
-                ));
-                items.screenshots.set_text(tr(Msg::MenuOpenFolder));
-                items.settings.set_text(tr(Msg::MenuSettings));
-                items.auto_copy.set_text(tr(Msg::MenuAutoCopy));
-                items.auto_save.set_text(tr(Msg::MenuAutoSave));
-                items.startup.set_text(tr(Msg::MenuStartup));
-                items.diagnostics.set_text(tr(Msg::MenuDiagnostics));
-                items.quit.set_text(tr(Msg::MenuQuit));
-                items.close_pins.set_text(tr(Msg::MenuClosePins));
-                items.repeat.set_text(repeat_menu_label(
-                    self.config.repeat_region_shortcut.as_ref(),
-                ));
+                set_icon_text(
+                    &items.region,
+                    &menu_label(tr(Msg::MenuRegion), &self.config.region_shortcut),
+                );
+                set_icon_text(
+                    &items.fullscreen,
+                    &menu_label(tr(Msg::MenuFullscreen), &self.config.fullscreen_shortcut),
+                );
+                set_icon_text(
+                    &items.repeat,
+                    &repeat_menu_label(self.config.repeat_region_shortcut.as_ref()),
+                );
+                // One loop instead of one inlined set_text per item.
+                let icons: [(&IconMenuItem, Msg); 5] = [
+                    (&items.screenshots, Msg::MenuOpenFolder),
+                    (&items.settings, Msg::MenuSettings),
+                    (&items.diagnostics, Msg::MenuDiagnostics),
+                    (&items.quit, Msg::MenuQuit),
+                    (&items.close_pins, Msg::MenuClosePins),
+                ];
+                for (item, id) in icons {
+                    set_icon_text(item, tr(id));
+                }
+                let checks: [(&CheckMenuItem, Msg); 3] = [
+                    (&items.auto_copy, Msg::MenuAutoCopy),
+                    (&items.auto_save, Msg::MenuAutoSave),
+                    (&items.startup, Msg::MenuStartup),
+                ];
+                for (item, id) in checks {
+                    set_check_text(item, tr(id));
+                }
             }
         });
     }

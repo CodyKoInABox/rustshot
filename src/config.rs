@@ -588,21 +588,45 @@ impl ThemeMode {
 }
 
 /// Which language the interface uses: the Windows display language, or a fixed choice.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum LanguageSetting {
     /// Follow the Windows display language (Portuguese gives Brazilian Portuguese).
     #[default]
-    #[serde(rename = "auto")]
     Auto,
-    #[serde(rename = "en")]
     English,
-    #[serde(rename = "pt-BR")]
     PortugueseBrazil,
 }
 
 impl LanguageSetting {
     fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+}
+
+impl LanguageSetting {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::English => "en",
+            Self::PortugueseBrazil => "pt-BR",
+        }
+    }
+}
+
+// Written by hand rather than derived: the derived impls cost a few KB of code for three names.
+impl Serialize for LanguageSetting {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
+}
+
+impl<'de> Deserialize<'de> for LanguageSetting {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = <std::borrow::Cow<'de, str>>::deserialize(deserializer)?;
+        [Self::Auto, Self::English, Self::PortugueseBrazil]
+            .into_iter()
+            .find(|setting| setting.name() == name)
+            .ok_or_else(|| de::Error::unknown_variant(&name, &["auto", "en", "pt-BR"]))
     }
 }
 
