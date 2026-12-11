@@ -52,7 +52,8 @@ captured pixels and clipboard contents are never logged.
   (Adler-32 combined), so the output is a standard PNG. Bands can also be compressed with fdeflate
   (`Compression::Fdeflate`): its header and checksum are cut off, the final-block flag is cleared
   and an empty stored block is appended, which is the same marker a sync flush leaves. The
-  clipboard PNG uses the Sub filter with fdeflate. Fast mode still uses the png crate's fdeflate path.
+  clipboard PNG uses the Sub filter with fdeflate bands, or the png crate's own fdeflate mode when only
+  one thread is available. Fast mode still uses the png crate's fdeflate path.
 - `platform/windows/capture`: monitor and virtual-desktop capture.
 - `snap`: platform-independent window snapping. It clips a z-ordered window list to the captured
   frame, answers "topmost window under this point", and tracks the hover/click/drag state.

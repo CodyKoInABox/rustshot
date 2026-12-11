@@ -113,7 +113,8 @@ internal Rust library crate.
   8 cores, the total time to build the clipboard PNG was 1.1x, 1.9x, 2.9x and 4.5x faster than the
   old single-threaded png crate path, and 1.8x, 1.7x, 1.5x and 1.5x faster than the zlib level 1
   bands. The files are about a third larger than zlib level 1 on UI content (still about 11%
-  smaller than the old path overall). Real Windows numbers are in the pull request.
+  smaller than the old path overall). With a single thread the copy keeps the old png crate path,
+  because the bands are slower there on Windows. Real Windows numbers are in the pull request.
 - **Esc steps back one level at a time**: it closes an open popup or discards the text or
   callout being typed, then cancels a drag, then deselects the selected object, and only then
   cancels the capture. Esc never deletes annotations.
