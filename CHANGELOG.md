@@ -15,14 +15,27 @@ internal Rust library crate.
   with `--autostart`. If the executable is moved, the stored path is updated the next time
   RustShot starts. Disabling RustShot in Task Manager's Startup apps or in Windows Settings is
   respected and shown as off.
+- **Tray left-click action.** Settings now lets you choose what a left-click on the tray icon does:
+  capture a region (the default), capture the full screen, or show the tray menu. The tray
+  tooltip lists your current shortcuts.
+- Quick **Auto-copy selected region** and **Auto-save selected region** toggles in the tray menu,
+  and the capture items show their shortcuts.
 
 ### Changed
 
+- The Settings dialog is regrouped into General, Keyboard shortcuts, Capture, and Saving and image
+  quality. It now follows the Windows message font, scales correctly on high-DPI and
+  mixed-DPI displays (including when it is dragged to another monitor), and has a proper tab
+  order, Alt mnemonics, Enter to save, and Esc to cancel.
+- Settings and Quit are greyed out in the tray menu while a capture is in progress, instead of
+  showing an error message.
+- The product name is spelled **RustShot** in all dialogs, menus, and messages.
 - Saving a PNG is faster: about 2.2x at the default setting and 2.6x at the fast setting on a
   3840x2160 screenshot, with files about 6-8% smaller.
 
 ### Fixed
 
+- Left-clicking the tray icon could open the tray menu and start a capture at the same time.
 - Copied screenshots now paste correctly in more apps
   ([#5](https://github.com/CodyKoInABox/rustshot/issues/5)). The clipboard now carries a real PNG
   (preferred by browsers, Discord, Slack, Teams, Office, GIMP, Photoshop, and Paint.NET) plus a
