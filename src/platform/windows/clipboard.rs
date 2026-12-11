@@ -64,8 +64,11 @@ use crate::{
     platform::windows::clock::LocalTime,
 };
 
-const OPEN_ATTEMPTS: usize = 10;
-const OPEN_RETRY_DELAY: Duration = Duration::from_millis(10);
+/// Clipboard managers, remote-desktop sync and other apps can hold the clipboard open for a few
+/// hundred milliseconds after every change. Retrying for about a second costs nothing when the
+/// clipboard is free and avoids a "clipboard is busy" failure when it is not.
+const OPEN_ATTEMPTS: usize = 50;
+const OPEN_RETRY_DELAY: Duration = Duration::from_millis(20);
 const WM_APP_COPY: u32 = WM_APP + 1;
 const WM_APP_SHUTDOWN: u32 = WM_APP + 2;
 const DROPEFFECT_COPY: u32 = 1;
