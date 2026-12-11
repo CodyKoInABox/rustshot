@@ -531,9 +531,12 @@ impl RustshotApp {
             return;
         }
         let scope = self.config.monitor_scope;
-        let sampled_cursor = if matches!(kind, CaptureKind::Region)
-            || matches!(scope, MonitorScope::CursorMonitor)
-        {
+        let region_all_displays = self.config.region_all_displays;
+        let needs_cursor = match kind {
+            CaptureKind::Region => !region_all_displays,
+            CaptureKind::Fullscreen => matches!(scope, MonitorScope::CursorMonitor),
+        };
+        let sampled_cursor = if needs_cursor {
             match current_cursor_position() {
                 Ok(position) => Some(position),
                 Err(error) => {
@@ -550,6 +553,9 @@ impl RustshotApp {
         let proxy = self.proxy.clone();
         thread::spawn(move || {
             let result = match kind {
+                CaptureKind::Region if region_all_displays => {
+                    capture_virtual_desktop_with_cursor(include_cursor)
+                }
                 CaptureKind::Region => {
                     let cursor = sampled_cursor.expect("region capture samples the cursor");
                     capture_monitor_at_with_cursor(cursor.x(), cursor.y(), include_cursor)
