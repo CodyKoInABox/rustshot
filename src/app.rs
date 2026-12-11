@@ -11,9 +11,12 @@ use anyhow::{Context, Result};
 use global_hotkey::{hotkey::HotKey, GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use rustshot::{
-    config::{config_path, Config, ConfigError, MonitorScope, ThemeMode, TrayLeftClick},
+    config::{
+        config_path, Config, ConfigError, LanguageSetting, MonitorScope, ThemeMode, TrayLeftClick,
+    },
     encode::{encode_and_save_atomic, encode_and_save_replace_atomic, EncodeOptions, OutputFormat},
     frame::{Frame, PhysicalRect},
+    i18n::{self, text as tr, Language, Msg},
     menu_icons::MenuIcon,
     platform::windows::{
         autostart,
@@ -79,10 +82,12 @@ struct TrayMenuItems {
     region: IconMenuItem,
     fullscreen: IconMenuItem,
     repeat: IconMenuItem,
+    screenshots: IconMenuItem,
     settings: IconMenuItem,
     auto_copy: CheckMenuItem,
     auto_save: CheckMenuItem,
     startup: CheckMenuItem,
+    diagnostics: IconMenuItem,
     quit: IconMenuItem,
 }
 
@@ -143,27 +148,42 @@ fn refresh_tray_menu() {
 fn toggle_launch_at_startup() {
     let enabled = launch_at_startup_enabled();
     if let Err(error) = autostart::set_enabled_for_current_executable(!enabled) {
-        show_error(
-            "Could not change launch at Windows startup",
-            &format!("{error:#}"),
-        );
+        show_error(Msg::ErrStartupChange, &format!("{error:#}"));
     }
 }
 
 /// Text for the tray icon tooltip: the click action and both shortcuts.
 fn tray_tooltip(config: &Config) -> String {
+    tray_tooltip_in(i18n::language(), config)
+}
+
+fn tray_tooltip_in(language: Language, config: &Config) -> String {
+    let text = |id| i18n::text_in(language, id);
     let click = match config.tray_left_click {
-        TrayLeftClick::Region => "Click: capture a region",
-        TrayLeftClick::FullScreen => "Click: capture the full screen",
-        TrayLeftClick::Menu => "Click: open the menu",
+        TrayLeftClick::Region => text(Msg::TipClickRegion),
+        TrayLeftClick::FullScreen => text(Msg::TipClickFullscreen),
+        TrayLeftClick::Menu => text(Msg::TipClickMenu),
     };
     let mut tooltip = format!(
-        "RustShot\n{click}\nRegion: {}\nFull screen: {}",
-        config.region_shortcut.display_label(),
-        config.fullscreen_shortcut.display_label()
+        "RustShot\n{click}\n{}\n{}",
+        i18n::format_in(
+            language,
+            Msg::TipRegion,
+            &[&config.region_shortcut.display_label()]
+        ),
+        i18n::format_in(
+            language,
+            Msg::TipFullscreen,
+            &[&config.fullscreen_shortcut.display_label()]
+        ),
     );
     if let Some(repeat) = &config.repeat_region_shortcut {
-        tooltip.push_str(&format!("\nRepeat: {}", repeat.display_label()));
+        tooltip.push('\n');
+        tooltip.push_str(&i18n::format_in(
+            language,
+            Msg::TipRepeat,
+            &[&repeat.display_label()],
+        ));
     }
     tooltip
 }
@@ -175,8 +195,8 @@ fn menu_label(name: &str, shortcut: &rustshot::config::Shortcut) -> String {
 /// Label for the Repeat last region item, which only shows a shortcut when one is set.
 fn repeat_menu_label(shortcut: Option<&rustshot::config::Shortcut>) -> String {
     match shortcut {
-        Some(shortcut) => menu_label("Repeat &last region", shortcut),
-        None => "Repeat &last region".to_owned(),
+        Some(shortcut) => menu_label(tr(Msg::MenuRepeat), shortcut),
+        None => tr(Msg::MenuRepeat).to_owned(),
     }
 }
 
@@ -231,6 +251,7 @@ pub fn run() -> Result<()> {
     wire_event_sources(&event_loop.create_proxy());
 
     let (config, config_recovery) = load_initial_config();
+    apply_language(config.language);
     let open_settings_on_start = std::env::args_os()
         .skip(1)
         .any(|argument| argument == "--settings");
@@ -279,23 +300,26 @@ fn wire_event_sources(proxy: &EventLoopProxy<AppEvent>) {
     }));
 }
 
+/// Switches the interface to the language the setting asks for ("auto" follows Windows).
+fn apply_language(setting: LanguageSetting) {
+    i18n::set_language(Language::resolve(setting, i18n::system_language()));
+}
+
 /// Returns the loaded settings and whether the file exists but could not be read.
 fn load_initial_config() -> (Config, bool) {
     match Config::load() {
         Ok(config) => {
             if config_path().is_ok_and(|path| !path.exists()) {
                 if let Err(error) = config.save() {
-                    show_error("Could not create settings", &error.to_string());
+                    show_error(Msg::ErrSettingsCreate, &error.to_string());
                 }
             }
             (config, false)
         }
         Err(error) => {
             show_error(
-                "Could not load settings",
-                &format!(
-                    "{error}\n\nRustShot will use safe defaults and will not overwrite the existing configuration until you save Settings. The unreadable file is backed up first."
-                ),
+                Msg::ErrSettingsLoad,
+                &format!("{error}\n\n{}", tr(Msg::SettingsLoadSafeDefaults)),
             );
             (Config::default(), true)
         }
@@ -400,7 +424,7 @@ impl RustshotApp {
                     self.tray = Some(tray);
                     self.mirror_menu_state();
                 }
-                Err(error) => show_error("Could not create tray icon", &error.to_string()),
+                Err(error) => show_error(Msg::ErrTrayIcon, &error.to_string()),
             }
         }
         if self.hotkeys.is_none() {
@@ -432,12 +456,14 @@ impl RustshotApp {
         let Some(window) = self.tray_window() else {
             return;
         };
-        let text = format!(
-            "Press {} to capture a region, or {} for the full screen.",
-            self.config.region_shortcut.display_label(),
-            self.config.fullscreen_shortcut.display_label()
+        let text = i18n::format(
+            Msg::FirstRunText,
+            &[
+                &self.config.region_shortcut.display_label(),
+                &self.config.fullscreen_shortcut.display_label(),
+            ],
         );
-        if !balloon::show(window, "RustShot is running", &text, BalloonKind::Info) {
+        if !balloon::show(window, tr(Msg::FirstRunTitle), &text, BalloonKind::Info) {
             return;
         }
         let mut updated = self.config.clone();
@@ -459,24 +485,23 @@ impl RustshotApp {
     /// tray balloon is possible.
     fn report_shortcut_failure(&self, detail: &str) {
         diagnostics::record_error("Could not register shortcuts", detail);
-        let text = format!(
-            "Another app may already use {} or {}. Open Settings from the tray menu and choose different shortcuts.",
-            self.config.region_shortcut.display_label(),
-            self.config.fullscreen_shortcut.display_label()
+        let text = i18n::format(
+            Msg::ShortcutsBalloonText,
+            &[
+                &self.config.region_shortcut.display_label(),
+                &self.config.fullscreen_shortcut.display_label(),
+            ],
         );
         let shown = self.tray_window().is_some_and(|window| {
             balloon::show(
                 window,
-                "RustShot could not register its shortcuts",
+                tr(Msg::ShortcutsBalloonTitle),
                 &text,
                 BalloonKind::Warning,
             )
         });
         if !shown {
-            show_error(
-                "Could not register shortcuts",
-                &format!("{detail}\n\n{text}"),
-            );
+            show_error(Msg::ErrShortcuts, &format!("{detail}\n\n{text}"));
         }
     }
 
@@ -503,6 +528,7 @@ impl RustshotApp {
 
     /// Applies tooltip, click behavior, and shortcut labels after Settings change them.
     fn sync_tray(&self) {
+        apply_language(self.config.language);
         self.mirror_menu_state();
         if let Some(tray) = &self.tray {
             let _ = tray.set_tooltip(Some(tray_tooltip(&self.config)));
@@ -510,13 +536,21 @@ impl RustshotApp {
         }
         TRAY_MENU.with(|menu| {
             if let Some(items) = menu.borrow().as_ref() {
-                items
-                    .region
-                    .set_text(menu_label("Capture &region", &self.config.region_shortcut));
+                items.region.set_text(menu_label(
+                    tr(Msg::MenuRegion),
+                    &self.config.region_shortcut,
+                ));
                 items.fullscreen.set_text(menu_label(
-                    "Capture &full screen",
+                    tr(Msg::MenuFullscreen),
                     &self.config.fullscreen_shortcut,
                 ));
+                items.screenshots.set_text(tr(Msg::MenuOpenFolder));
+                items.settings.set_text(tr(Msg::MenuSettings));
+                items.auto_copy.set_text(tr(Msg::MenuAutoCopy));
+                items.auto_save.set_text(tr(Msg::MenuAutoSave));
+                items.startup.set_text(tr(Msg::MenuStartup));
+                items.diagnostics.set_text(tr(Msg::MenuDiagnostics));
+                items.quit.set_text(tr(Msg::MenuQuit));
                 items.repeat.set_text(repeat_menu_label(
                     self.config.repeat_region_shortcut.as_ref(),
                 ));
@@ -539,7 +573,7 @@ impl RustshotApp {
         }
         match self.persist_settings(&updated) {
             Ok(()) => self.config = updated,
-            Err(error) => show_error("Could not save the setting", &format!("{error:#}")),
+            Err(error) => show_error(Msg::ErrSaveSetting, &format!("{error:#}")),
         }
     }
 
@@ -557,7 +591,7 @@ impl RustshotApp {
             match current_cursor_position() {
                 Ok(position) => Some(position),
                 Err(error) => {
-                    show_error("Screenshot failed", &error.to_string());
+                    show_error(Msg::ScreenshotFailed, &error.to_string());
                     return;
                 }
             }
@@ -613,10 +647,7 @@ impl RustshotApp {
             return;
         }
         let Some(region) = self.last_region else {
-            self.notify(
-                "Nothing to repeat yet",
-                "Capture a region first; this shortcut then captures the same area again.",
-            );
+            self.notify(Msg::NothingToRepeatTitle, tr(Msg::NothingToRepeatText));
             return;
         };
         self.busy = true;
@@ -636,7 +667,7 @@ impl RustshotApp {
             Err(error) => {
                 self.busy = false;
                 self.mirror_menu_state();
-                show_error("Could not repeat the last region", &error);
+                show_error(Msg::ErrRepeatRegion, &error);
                 return;
             }
         };
@@ -646,7 +677,7 @@ impl RustshotApp {
             if let Err(error) = copy_to_clipboard(&frame, self.copy_options()) {
                 self.busy = false;
                 self.mirror_menu_state();
-                show_error("Could not copy screenshot", &error.to_string());
+                show_error(Msg::ErrCopy, &error.to_string());
                 return;
             }
         }
@@ -660,10 +691,10 @@ impl RustshotApp {
     }
 
     /// A tray balloon when possible, otherwise a message box.
-    fn notify(&self, title: &str, text: &str) {
+    fn notify(&self, title: Msg, text: &str) {
         let shown = self
             .tray_window()
-            .is_some_and(|window| balloon::show(window, title, text, BalloonKind::Info));
+            .is_some_and(|window| balloon::show(window, tr(title), text, BalloonKind::Info));
         if !shown {
             show_error(title, text);
         }
@@ -686,7 +717,7 @@ impl RustshotApp {
             Ok(frame) => frame,
             Err(error) => {
                 self.busy = false;
-                show_error("Screenshot failed", &error);
+                show_error(Msg::ScreenshotFailed, &error);
                 return;
             }
         };
@@ -706,7 +737,7 @@ impl RustshotApp {
                 Ok(overlay) => self.overlay = Some(overlay),
                 Err(error) => {
                     self.busy = false;
-                    show_error("Could not open the region editor", &error.to_string());
+                    show_error(Msg::ErrOpenEditor, &error.to_string());
                 }
             },
             CaptureKind::Fullscreen => {
@@ -768,16 +799,16 @@ impl RustshotApp {
         let extension = default_options.format.extension();
         let file_name = format!("{}.{}", screenshot_stem(), extension);
         let dialog = FileDialog::new()
-            .set_title("Save screenshot")
+            .set_title(tr(Msg::SaveDialogTitle))
             .set_directory(&self.config.autosave_directory)
             .set_file_name(file_name);
         let dialog = match default_options.format {
             OutputFormat::Png => dialog
-                .add_filter("PNG image", &["png"])
-                .add_filter("JPEG image", &["jpg", "jpeg"]),
+                .add_filter(tr(Msg::FilterPng), &["png"])
+                .add_filter(tr(Msg::FilterJpeg), &["jpg", "jpeg"]),
             OutputFormat::Jpeg => dialog
-                .add_filter("JPEG image", &["jpg", "jpeg"])
-                .add_filter("PNG image", &["png"]),
+                .add_filter(tr(Msg::FilterJpeg), &["jpg", "jpeg"])
+                .add_filter(tr(Msg::FilterPng), &["png"]),
         };
         let selected = dialog.save_file();
 
@@ -798,11 +829,13 @@ impl RustshotApp {
             && replace_existing
             && MessageDialog::new()
                 .set_level(MessageLevel::Warning)
-                .set_title("Replace existing screenshot?")
-                .set_description(format!(
-                    "RustShot will save this image as .{}.\n\nReplace `{}`?",
-                    selected_format.extension(),
-                    destination.display()
+                .set_title(tr(Msg::ReplaceTitle))
+                .set_description(i18n::format(
+                    Msg::ReplaceText,
+                    &[
+                        selected_format.extension(),
+                        &destination.display().to_string(),
+                    ],
                 ))
                 .set_buttons(MessageButtons::YesNo)
                 .show()
@@ -846,7 +879,7 @@ impl RustshotApp {
                         self.busy = false;
                     }
                     Err(error) => {
-                        show_error("Could not copy screenshot", &error.to_string());
+                        show_error(Msg::ErrCopy, &error.to_string());
                         self.set_overlay_visible(true);
                     }
                 }
@@ -859,7 +892,7 @@ impl RustshotApp {
             OverlayOutcome::Error(error) => {
                 self.overlay = None;
                 self.busy = false;
-                show_error("Region editor failed", &error);
+                show_error(Msg::EditorFailed, &error);
             }
         }
     }
@@ -867,7 +900,7 @@ impl RustshotApp {
     fn finish_region_automatically(&mut self, frame: Frame) {
         if self.config.region_auto_copy {
             if let Err(error) = copy_to_clipboard(&frame, self.copy_options()) {
-                show_error("Could not copy screenshot", &error.to_string());
+                show_error(Msg::ErrCopy, &error.to_string());
                 return;
             }
         }
@@ -898,7 +931,7 @@ impl RustshotApp {
             self.config_recovery,
             Config::save,
         ) {
-            show_error("Could not remember editor preferences", &error.to_string());
+            show_error(Msg::ErrEditorPrefs, &error.to_string());
         }
     }
 
@@ -915,7 +948,7 @@ impl RustshotApp {
             MENU_REPEAT_REGION => self.start_repeat_capture(),
             MENU_OPEN_SCREENSHOTS => {
                 if let Err(error) = open_path(&self.config.autosave_directory) {
-                    show_error("Could not open screenshot folder", &error.to_string());
+                    show_error(Msg::ErrOpenFolder, &error.to_string());
                 }
             }
             MENU_OPEN_SETTINGS => self.open_settings_window(),
@@ -934,26 +967,23 @@ impl RustshotApp {
                 Ok(report) => {
                     let directory = report.parent().unwrap_or_else(|| Path::new("."));
                     if let Err(error) = open_path(directory) {
-                        show_error("Could not open diagnostics", &error.to_string());
+                        show_error(Msg::ErrOpenDiagnostics, &error.to_string());
                     } else {
                         MessageDialog::new()
                             .set_level(MessageLevel::Info)
-                            .set_title("Diagnostic report created")
-                            .set_description(format!(
-                                "RustShot saved the report to `{}`. Review it before attaching it to a support request.",
-                                report.display()
+                            .set_title(tr(Msg::DiagnosticsCreatedTitle))
+                            .set_description(i18n::format(
+                                Msg::DiagnosticsCreatedText,
+                                &[&report.display().to_string()],
                             ))
                             .show();
                     }
                 }
-                Err(error) => show_error("Could not create diagnostics", &error.to_string()),
+                Err(error) => show_error(Msg::ErrCreateDiagnostics, &error.to_string()),
             },
             MENU_QUIT => {
                 if self.busy || self.settings_window.is_some() {
-                    show_error(
-                        "RustShot is busy",
-                        "Finish or cancel the current capture, settings, save, or print operation before quitting.",
-                    );
+                    show_error(Msg::BusyTitle, tr(Msg::BusyText));
                 } else {
                     event_loop.exit();
                 }
@@ -1009,8 +1039,8 @@ impl RustshotApp {
         if let Err(error) = spawn_result {
             self.settings_window = None;
             show_error(
-                "Could not open settings",
-                &format!("Could not start the settings window: {error}"),
+                Msg::ErrOpenSettings,
+                &i18n::format(Msg::ErrOpenSettingsWindow, &[&error.to_string()]),
             );
         }
     }
@@ -1184,7 +1214,7 @@ impl ApplicationHandler<AppEvent> for RustshotApp {
                 (SaveOrigin::Autosave, Ok(_)) => self.busy = false,
                 (SaveOrigin::Autosave, Err(error)) => {
                     self.busy = false;
-                    show_error("Could not save screenshot", &error);
+                    show_error(Msg::ErrSaveScreenshot, &error);
                 }
                 (SaveOrigin::Editor, Ok(_)) => {
                     self.remember_overlay_preferences();
@@ -1192,7 +1222,7 @@ impl ApplicationHandler<AppEvent> for RustshotApp {
                     self.busy = false;
                 }
                 (SaveOrigin::Editor, Err(error)) => {
-                    show_error("Could not save screenshot", &error);
+                    show_error(Msg::ErrSaveScreenshot, &error);
                     self.set_overlay_visible(true);
                 }
             },
@@ -1204,7 +1234,7 @@ impl ApplicationHandler<AppEvent> for RustshotApp {
                 }
                 Ok(PrintOutcome::Cancelled) => self.set_overlay_visible(true),
                 Err(error) => {
-                    show_error("Could not print screenshot", &error);
+                    show_error(Msg::ErrPrintScreenshot, &error);
                     self.set_overlay_visible(true);
                 }
             },
@@ -1246,7 +1276,7 @@ impl ApplicationHandler<AppEvent> for RustshotApp {
                         }
                     }
                     if let Err(error) = result {
-                        show_error("Settings window failed", &error);
+                        show_error(Msg::SettingsWindowFailed, &error);
                     }
                 }
             }
@@ -1384,14 +1414,14 @@ fn build_tray_icon(config: &Config) -> Result<TrayIcon> {
     let menu = Menu::new();
     let region = IconMenuItem::with_id(
         MENU_CAPTURE_REGION,
-        menu_label("Capture &region", &config.region_shortcut),
+        menu_label(tr(Msg::MenuRegion), &config.region_shortcut),
         true,
         menu_icon(MenuIcon::Region),
         None,
     );
     let fullscreen = IconMenuItem::with_id(
         MENU_CAPTURE_FULLSCREEN,
-        menu_label("Capture &full screen", &config.fullscreen_shortcut),
+        menu_label(tr(Msg::MenuFullscreen), &config.fullscreen_shortcut),
         true,
         menu_icon(MenuIcon::FullScreen),
         None,
@@ -1405,49 +1435,49 @@ fn build_tray_icon(config: &Config) -> Result<TrayIcon> {
     );
     let screenshots = IconMenuItem::with_id(
         MENU_OPEN_SCREENSHOTS,
-        "&Open screenshot folder",
+        tr(Msg::MenuOpenFolder),
         true,
         menu_icon(MenuIcon::Folder),
         None,
     );
     let settings = IconMenuItem::with_id(
         MENU_OPEN_SETTINGS,
-        "&Settings...",
+        tr(Msg::MenuSettings),
         true,
         menu_icon(MenuIcon::Settings),
         None,
     );
     let auto_copy = CheckMenuItem::with_id(
         MENU_AUTO_COPY,
-        "Auto-&copy selected region",
+        tr(Msg::MenuAutoCopy),
         true,
         config.region_auto_copy,
         None,
     );
     let auto_save = CheckMenuItem::with_id(
         MENU_AUTO_SAVE,
-        "&Auto-save selected region",
+        tr(Msg::MenuAutoSave),
         true,
         config.region_autosave,
         None,
     );
     let startup = CheckMenuItem::with_id(
         MENU_LAUNCH_AT_STARTUP,
-        "&Launch at Windows startup",
+        tr(Msg::MenuStartup),
         true,
         launch_at_startup_enabled(),
         None,
     );
     let diagnostics = IconMenuItem::with_id(
         MENU_DIAGNOSTICS,
-        "Create &diagnostic report",
+        tr(Msg::MenuDiagnostics),
         true,
         menu_icon(MenuIcon::Report),
         None,
     );
     let quit = IconMenuItem::with_id(
         MENU_QUIT,
-        "&Quit RustShot",
+        tr(Msg::MenuQuit),
         true,
         menu_icon(MenuIcon::Quit),
         None,
@@ -1473,10 +1503,12 @@ fn build_tray_icon(config: &Config) -> Result<TrayIcon> {
             region,
             fullscreen,
             repeat,
+            screenshots,
             settings,
             auto_copy,
             auto_save,
             startup,
+            diagnostics,
             quit,
         });
     });
@@ -1568,11 +1600,12 @@ fn explorer_path(system_root: Option<std::ffi::OsString>) -> Result<PathBuf> {
     Ok(PathBuf::from(system_root).join("explorer.exe"))
 }
 
-fn show_error(title: &str, description: &str) {
-    diagnostics::record_error(title, description);
+/// Shows an error dialog titled in the current language; the log line stays English.
+fn show_error(title: Msg, description: &str) {
+    diagnostics::record_error(i18n::text_in(Language::English, title), description);
     MessageDialog::new()
         .set_level(MessageLevel::Error)
-        .set_title(title)
+        .set_title(tr(title))
         .set_description(description)
         .show();
 }
@@ -1833,6 +1866,32 @@ mod tests {
         assert!(super::tray_tooltip(&config).contains("Click: open the menu"));
         // Windows truncates tray tooltips at 127 UTF-16 units.
         assert!(super::tray_tooltip(&config).encode_utf16().count() < 128);
+    }
+
+    #[test]
+    fn portuguese_tray_tooltip_names_the_click_and_fits_with_every_line_present() {
+        use rustshot::{
+            config::{Shortcut, TrayLeftClick},
+            i18n::Language,
+        };
+        let config = Config {
+            tray_left_click: TrayLeftClick::FullScreen,
+            repeat_region_shortcut: Some(Shortcut::new("control+shift+F12").unwrap()),
+            ..Config::default()
+        };
+        let tooltip = super::tray_tooltip_in(Language::PortugueseBrazil, &config);
+        assert!(
+            tooltip.contains("Clique: capturar a tela inteira"),
+            "{tooltip}"
+        );
+        assert!(tooltip.contains("Região: Ctrl+Shift+F10"), "{tooltip}");
+        assert!(
+            tooltip.contains("Tela inteira: Ctrl+Shift+F11"),
+            "{tooltip}"
+        );
+        assert!(tooltip.contains("Repetir: Ctrl+Shift+F12"), "{tooltip}");
+        // Windows truncates tray tooltips at 127 UTF-16 units.
+        assert!(tooltip.encode_utf16().count() < 128, "{tooltip}");
     }
 
     #[test]
