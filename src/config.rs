@@ -93,6 +93,10 @@ pub struct Config {
     /// default value (follow Windows) so older releases can still read the file.
     #[serde(skip_serializing_if = "ThemeMode::is_default")]
     pub theme: ThemeMode,
+    /// Language of the interface. Omitted from the file while it has the default value
+    /// (automatic, which follows the Windows display language).
+    #[serde(skip_serializing_if = "LanguageSetting::is_default")]
+    pub language: LanguageSetting,
     /// Set once the first-run tray notification has been shown. Omitted from
     /// the file until then.
     #[serde(skip_serializing_if = "is_false")]
@@ -290,6 +294,7 @@ impl Default for Config {
             editor_stroke_width: 1,
             tray_left_click: TrayLeftClick::default(),
             theme: ThemeMode::default(),
+            language: LanguageSetting::default(),
             first_run_tip_shown: false,
         }
     }
@@ -558,6 +563,25 @@ impl ThemeMode {
     }
 }
 
+/// Which language the interface uses: the Windows display language, or a fixed choice.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum LanguageSetting {
+    /// Follow the Windows display language (Portuguese gives Brazilian Portuguese).
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "en")]
+    English,
+    #[serde(rename = "pt-BR")]
+    PortugueseBrazil,
+}
+
+impl LanguageSetting {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Editor tool persisted between region-capture sessions.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -793,8 +817,8 @@ mod tests {
     };
 
     use super::{
-        Config, ConfigError, ConfigValidationError, EditorTool, MonitorScope, PngCompression,
-        RgbColor, ScreenshotFormat, Shortcut, ThemeMode, TrayLeftClick,
+        Config, ConfigError, ConfigValidationError, EditorTool, LanguageSetting, MonitorScope,
+        PngCompression, RgbColor, ScreenshotFormat, Shortcut, ThemeMode, TrayLeftClick,
     };
 
     static TEST_DIRECTORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -939,6 +963,7 @@ mod tests {
             editor_stroke_width: 3,
             tray_left_click: TrayLeftClick::Menu,
             theme: ThemeMode::Dark,
+            language: LanguageSetting::PortugueseBrazil,
             first_run_tip_shown: true,
         };
 
@@ -1023,6 +1048,33 @@ mod tests {
         assert!(decoded.region_all_displays);
         let decoded: Config = toml::from_str("").expect("empty file uses defaults");
         assert!(!decoded.region_all_displays);
+    }
+
+    #[test]
+    fn language_follows_windows_by_default_and_is_only_written_when_changed() {
+        assert_eq!(Config::default().language, LanguageSetting::Auto);
+        let serialized = toml::to_string_pretty(&Config::default()).expect("serializes");
+        assert!(!serialized.contains("language"), "{serialized}");
+
+        for (setting, text) in [
+            (LanguageSetting::English, "en"),
+            (LanguageSetting::PortugueseBrazil, "pt-BR"),
+        ] {
+            let config = Config {
+                language: setting,
+                ..Config::default()
+            };
+            let serialized = toml::to_string_pretty(&config).expect("serializes");
+            assert!(
+                serialized.contains(&format!("language = \"{text}\"")),
+                "{serialized}"
+            );
+            let decoded: Config = toml::from_str(&serialized).expect("deserializes");
+            assert_eq!(decoded.language, setting);
+        }
+        let decoded: Config = toml::from_str("language = \"auto\"").expect("explicit auto");
+        assert_eq!(decoded.language, LanguageSetting::Auto);
+        assert!(toml::from_str::<Config>("language = \"klingon\"").is_err());
     }
 
     #[test]

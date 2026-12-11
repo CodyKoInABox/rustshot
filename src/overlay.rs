@@ -13,6 +13,7 @@ use rustshot::{
     },
     config::{EditorTool, RgbColor},
     frame::{Frame, PhysicalPoint, PhysicalRect},
+    i18n::{text as tr, Msg},
     raster,
     snap::{SnapState, SnapTargets},
 };
@@ -2297,31 +2298,31 @@ impl ToolbarButton {
         matches!(self, Self::Undo | Self::Color | Self::Save)
     }
 
-    const fn tooltip(self) -> &'static str {
-        match self {
-            Self::Select => "Select/move/resize (V)",
-            Self::Pen => "Pen (P)",
-            Self::Highlighter => "Highlighter (H)",
-            Self::Line => "Line (L)",
-            Self::Arrow => "Arrow (A)",
-            Self::Rectangle => "Rectangle (R)",
-            Self::Ellipse => "Ellipse (E)",
-            Self::Text => "Text box (T)",
-            Self::Callout => "Callout (Q)",
-            Self::Redact => "Secure redact (B)",
-            Self::Pixelate => "Pixelate (M)",
-            Self::Eraser => "Delete object (D)",
-            Self::Crop => "Crop/resize selection (G)",
-            Self::Eyedropper => "Eyedropper (I)",
-            Self::Undo => "Undo (Ctrl+Z)",
-            Self::Redo => "Redo (Ctrl+Y)",
-            Self::Color => "Color (K cycles, Shift+K custom)",
-            Self::Width => "Stroke width / text size",
-            Self::Save => "Save As (S)",
-            Self::Copy => "Copy (C or Enter)",
-            Self::Print => "Print (O)",
-            Self::Pin => "Pin to screen (F)",
-        }
+    fn tooltip(self) -> &'static str {
+        tr(match self {
+            Self::Select => Msg::ToolSelect,
+            Self::Pen => Msg::ToolPen,
+            Self::Highlighter => Msg::ToolHighlighter,
+            Self::Line => Msg::ToolLine,
+            Self::Arrow => Msg::ToolArrow,
+            Self::Rectangle => Msg::ToolRectangle,
+            Self::Ellipse => Msg::ToolEllipse,
+            Self::Text => Msg::ToolText,
+            Self::Callout => Msg::ToolCallout,
+            Self::Redact => Msg::ToolRedact,
+            Self::Pixelate => Msg::ToolPixelate,
+            Self::Eraser => Msg::ToolEraser,
+            Self::Crop => Msg::ToolCrop,
+            Self::Eyedropper => Msg::ToolEyedropper,
+            Self::Undo => Msg::ToolUndo,
+            Self::Redo => Msg::ToolRedo,
+            Self::Color => Msg::ToolColor,
+            Self::Width => Msg::ToolWidth,
+            Self::Save => Msg::ToolSave,
+            Self::Copy => Msg::ToolCopy,
+            Self::Print => Msg::ToolPrint,
+            Self::Pin => Msg::ToolPin,
+        })
     }
 }
 
@@ -3606,24 +3607,22 @@ impl<'a> ToolbarIconPainter<'a> {
     }
 }
 
-const HINTS_DEFAULT: &str =
-    "V Select  P Pen  T Text  B Redact  G Crop  K Color  Enter Copy  S Save  Esc Cancel";
-const HINTS_SELECTED: &str =
-    "Delete Remove  Arrows Nudge  K Color  Enter Copy  S Save  Esc Deselect";
-const HINTS_TEXT: &str = "Enter Done  Shift+Enter New line  Esc Discard";
-const HINTS_POPUP: &str = "Click to pick  Esc Close";
+/// The hint bar message for what the editor is doing right now.
+fn hint_message(editor: &Editor) -> Msg {
+    if editor.text_draft.is_some() {
+        Msg::HintsText
+    } else if editor.popup.is_some() {
+        Msg::HintsPopup
+    } else if editor.selected.is_some() {
+        Msg::HintsSelected
+    } else {
+        Msg::HintsDefault
+    }
+}
 
 /// The hint bar text for what the editor is doing right now.
 fn shortcut_hints(editor: &Editor) -> &'static str {
-    if editor.text_draft.is_some() {
-        HINTS_TEXT
-    } else if editor.popup.is_some() {
-        HINTS_POPUP
-    } else if editor.selected.is_some() {
-        HINTS_SELECTED
-    } else {
-        HINTS_DEFAULT
-    }
+    tr(hint_message(editor))
 }
 
 /// Where the shortcut hint bar goes: the bottom-left corner, or the top-left
@@ -3768,7 +3767,7 @@ fn draw_text_draft(
     draft: &TextDraft,
 ) {
     let content = if draft.text.is_empty() {
-        "Type text..."
+        tr(Msg::TypeText)
     } else {
         &draft.text
     };
@@ -5104,11 +5103,11 @@ mod tests {
     #[test]
     fn hint_bar_text_follows_the_editor_state() {
         let mut editor = test_editor();
-        assert_eq!(shortcut_hints(&editor), HINTS_DEFAULT);
+        assert_eq!(hint_message(&editor), Msg::HintsDefault);
         editor.selected = Some(0);
-        assert_eq!(shortcut_hints(&editor), HINTS_SELECTED);
+        assert_eq!(hint_message(&editor), Msg::HintsSelected);
         editor.popup = Some(PopupKind::Width);
-        assert_eq!(shortcut_hints(&editor), HINTS_POPUP);
+        assert_eq!(hint_message(&editor), Msg::HintsPopup);
         editor.text_draft = Some(TextDraft {
             position: Point::new(0.0, 0.0),
             callout_anchor: None,
@@ -5116,8 +5115,12 @@ mod tests {
             color: Color::WHITE,
             size: 14.0,
         });
-        assert_eq!(shortcut_hints(&editor), HINTS_TEXT);
-        assert!(HINTS_DEFAULT.ends_with("Esc Cancel") && HINTS_SELECTED.ends_with("Esc Deselect"));
+        assert_eq!(hint_message(&editor), Msg::HintsText);
+        let english = |id| rustshot::i18n::text_in(rustshot::i18n::Language::English, id);
+        assert!(
+            english(Msg::HintsDefault).ends_with("Esc Cancel")
+                && english(Msg::HintsSelected).ends_with("Esc Deselect")
+        );
     }
 
     fn region_test_editor(source: &Frame) -> Editor {

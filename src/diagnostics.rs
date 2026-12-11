@@ -10,6 +10,7 @@ use std::{
 
 use rustshot::{
     config::{config_path, Config},
+    i18n::{self, Language, Msg},
     platform::windows::clock::LocalTime,
 };
 
@@ -84,8 +85,8 @@ pub fn write_report(config: &Config) -> io::Result<PathBuf> {
     let recent_log = fs::read_to_string(&log_path)
         .ok()
         .map(|log| tail_lines(&log, REPORT_LOG_LINES))
-        .unwrap_or_else(|| "No diagnostic log is available.\n".to_owned());
-    let report = report_text(config, &log_path, &recent_log);
+        .unwrap_or_else(|| i18n::text(Msg::DiagNoLog).to_owned());
+    let report = report_text(i18n::language(), config, &log_path, &recent_log);
     let report_path = directory.join(REPORT_FILE_NAME);
     fs::write(&report_path, report)?;
     Ok(report_path)
@@ -107,72 +108,101 @@ fn tail_lines(contents: &str, count: usize) -> String {
     tail
 }
 
-fn report_text(config: &Config, log_path: &std::path::Path, recent_log: &str) -> String {
+fn report_text(
+    language: Language,
+    config: &Config,
+    log_path: &std::path::Path,
+    recent_log: &str,
+) -> String {
+    let line = |report: &mut String, id: Msg, value: &dyn std::fmt::Display| {
+        let _ = writeln!(
+            report,
+            "{}",
+            i18n::format_in(language, id, &[&value.to_string()])
+        );
+    };
     let mut report = String::new();
     let profile = if cfg!(debug_assertions) {
         "debug"
     } else {
         "release"
     };
-    let _ = writeln!(report, "RustShot diagnostics");
-    let _ = writeln!(report, "====================");
-    let _ = writeln!(report, "Version: {}", env!("CARGO_PKG_VERSION"));
-    let _ = writeln!(
-        report,
-        "Target: {}-{}",
-        std::env::consts::ARCH,
-        std::env::consts::OS
+    let title = i18n::text_in(language, Msg::DiagTitle);
+    let _ = writeln!(report, "{title}");
+    let _ = writeln!(report, "{}", "=".repeat(title.chars().count()));
+    line(&mut report, Msg::DiagVersion, &env!("CARGO_PKG_VERSION"));
+    line(
+        &mut report,
+        Msg::DiagTarget,
+        &format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
     );
-    let _ = writeln!(report, "Build profile: {profile}");
-    let _ = writeln!(report, "Configuration schema: {}", config.config_version);
-    let _ = writeln!(
-        report,
-        "Configuration path: {}",
-        config_path().map_or_else(
-            |error| format!("unavailable ({error})"),
-            |path| path.display().to_string()
-        )
+    line(&mut report, Msg::DiagProfile, &profile);
+    line(&mut report, Msg::DiagSchema, &config.config_version);
+    line(
+        &mut report,
+        Msg::DiagConfigPath,
+        &config_path().map_or_else(
+            |error| i18n::format_in(language, Msg::DiagUnavailable, &[&error.to_string()]),
+            |path| path.display().to_string(),
+        ),
     );
-    let _ = writeln!(report, "Diagnostic log: {}", log_path.display());
-    let _ = writeln!(
-        report,
-        "Autosave directory: {}",
-        config.autosave_directory.display()
+    line(&mut report, Msg::DiagLogPath, &log_path.display());
+    line(
+        &mut report,
+        Msg::DiagAutosaveDir,
+        &config.autosave_directory.display(),
     );
-    let _ = writeln!(
-        report,
-        "Full-screen shortcut: {}",
-        config.fullscreen_shortcut
+    line(
+        &mut report,
+        Msg::DiagFullscreenShortcut,
+        &config.fullscreen_shortcut,
     );
-    let _ = writeln!(report, "Region shortcut: {}", config.region_shortcut);
-    let _ = writeln!(report, "Image format: {:?}", config.image_format);
-    let _ = writeln!(report, "Monitor scope: {:?}", config.monitor_scope);
-    let _ = writeln!(report, "Include cursor: {}", config.include_cursor);
-    let _ = writeln!(report, "Snap to windows: {}", config.snap_to_windows);
-    let _ = writeln!(
-        report,
-        "Region selector covers all displays: {}",
-        config.region_all_displays
+    line(
+        &mut report,
+        Msg::DiagRegionShortcut,
+        &config.region_shortcut,
     );
-    let _ = writeln!(
-        report,
-        "Repeat-region shortcut: {}",
-        config
-            .repeat_region_shortcut
-            .as_ref()
-            .map_or_else(|| "off".to_owned(), |shortcut| shortcut.display_label())
+    line(
+        &mut report,
+        Msg::DiagImageFormat,
+        &format!("{:?}", config.image_format),
     );
-    let _ = writeln!(report, "Region auto-copy: {}", config.region_auto_copy);
-    let _ = writeln!(
-        report,
-        "Copy includes file: {}",
-        config.clipboard_include_file
+    line(
+        &mut report,
+        Msg::DiagMonitorScope,
+        &format!("{:?}", config.monitor_scope),
     );
-    let _ = writeln!(report, "Region autosave: {}", config.region_autosave);
-    let _ = writeln!(report, "Tray left click: {:?}", config.tray_left_click);
+    line(&mut report, Msg::DiagIncludeCursor, &config.include_cursor);
+    line(&mut report, Msg::DiagSnap, &config.snap_to_windows);
+    line(
+        &mut report,
+        Msg::DiagAllDisplays,
+        &config.region_all_displays,
+    );
+    line(
+        &mut report,
+        Msg::DiagRepeat,
+        &config.repeat_region_shortcut.as_ref().map_or_else(
+            || i18n::text_in(language, Msg::DiagOff).to_owned(),
+            |shortcut| shortcut.display_label(),
+        ),
+    );
+    line(&mut report, Msg::DiagAutoCopy, &config.region_auto_copy);
+    line(
+        &mut report,
+        Msg::DiagCopyFile,
+        &config.clipboard_include_file,
+    );
+    line(&mut report, Msg::DiagAutosave, &config.region_autosave);
+    line(
+        &mut report,
+        Msg::DiagTrayClick,
+        &format!("{:?}", config.tray_left_click),
+    );
     let _ = writeln!(report);
-    let _ = writeln!(report, "Recent diagnostic log");
-    let _ = writeln!(report, "---------------------");
+    let heading = i18n::text_in(language, Msg::DiagRecentLog);
+    let _ = writeln!(report, "{heading}");
+    let _ = writeln!(report, "{}", "-".repeat(heading.chars().count()));
     report.push_str(recent_log);
     report
 }
@@ -180,12 +210,13 @@ fn report_text(config: &Config, log_path: &std::path::Path, recent_log: &str) ->
 #[cfg(test)]
 mod tests {
     use super::{report_text, tail_lines};
-    use rustshot::config::Config;
+    use rustshot::{config::Config, i18n::Language};
     use std::path::Path;
 
     #[test]
     fn diagnostic_report_contains_version_schema_and_recent_log() {
         let report = report_text(
+            Language::English,
             &Config::default(),
             Path::new(r"C:\Rustshot\rustshot.log"),
             "a recent error\n",
@@ -193,6 +224,23 @@ mod tests {
 
         assert!(report.contains(concat!("Version: ", env!("CARGO_PKG_VERSION"))));
         assert!(report.contains("Configuration schema: 1"));
+        assert!(report.contains("a recent error"));
+    }
+
+    #[test]
+    fn diagnostic_report_headings_follow_the_language_and_keep_the_data() {
+        let report = report_text(
+            Language::PortugueseBrazil,
+            &Config::default(),
+            Path::new(r"C:\Rustshot\rustshot.log"),
+            "a recent error\n",
+        );
+
+        assert!(report.starts_with("Diagnóstico do RustShot\n=======================\n"));
+        assert!(report.contains(concat!("Versão: ", env!("CARGO_PKG_VERSION"))));
+        assert!(report.contains("Esquema da configuração: 1"));
+        assert!(report.contains("Atalho de repetir região: "));
+        assert!(report.contains("Registro de diagnóstico recente\n-----------"));
         assert!(report.contains("a recent error"));
     }
 

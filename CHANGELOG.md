@@ -29,6 +29,17 @@ internal Rust library crate.
 
 ### Added
 
+- **Português (Brasil).** The whole interface (Settings, tray menu and tooltip, balloons, error
+  dialogs, the editor's tooltips and hint bar, and the headings of the diagnostic report) is also
+  available in Brazilian Portuguese. It is picked from the Windows display language (any Portuguese
+  gives pt-BR), and a new **Language** setting (`language` = `"auto"`, `"en"` or `"pt-BR"` in
+  `config.toml`, omitted while it is `"auto"`) can force either one. A change applies at once.
+  The strings live in one compile-time table (`src/i18n.rs`), with English as the fallback and
+  tests for placeholders, menu and Settings shortcut letters, and label widths. Log lines and
+  configuration keys stay English, and the system message-box buttons follow the Windows language.
+  The release exe (mingw build) grows by about 36 KB, from 2,119,168 to 2,155,520 bytes:
+  about 12 KB of Portuguese text and string tables, and about 22 KB of lookup and formatting code
+  and of code for the new setting.
 - With the **Select tool and nothing selected, the arrow keys move the capture region** by 1 px
   (10 px with Shift), as they already did with Crop. The move can be undone.
 - **Dark mode** for Settings and the tray menu. They follow the Windows app theme
