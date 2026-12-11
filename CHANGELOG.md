@@ -37,7 +37,7 @@ internal Rust library crate.
   The strings live in one compile-time table (`src/i18n.rs`), with English as the fallback and
   tests for placeholders, menu and Settings shortcut letters, and label widths. Log lines and
   configuration keys stay English, and the system message-box buttons follow the Windows language.
-  The release exe (mingw build) grows by about 34 KB, from 2,100,224 to 2,134,528 bytes:
+  The release exe (mingw build) grows by about 34 KB, from 2,113,024 to 2,148,352 bytes:
   about 12 KB of Portuguese text and string tables, and about 22 KB of lookup and formatting code
   and of code for the new setting.
 - With the **Select tool and nothing selected, the arrow keys move the capture region** by 1 px
