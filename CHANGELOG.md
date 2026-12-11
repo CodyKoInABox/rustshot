@@ -8,6 +8,16 @@ internal Rust library crate.
 
 ### Added
 
+- **Color and width popups.** Clicking the editor's color button opens a palette of 12 preset
+  swatches (the current one is ringed), a bar showing the current color, and a "..." button for
+  the custom color dialog; clicking the width button opens a list of the four stroke widths (or
+  text sizes with the text tools). They close when you pick, press Esc, or click elsewhere, scale
+  with the display, and open on the side of the toolbar away from the selection.
+- Tiny **shortcut letters** in the corner of the toolbar buttons (and in the tooltips), for
+  example the P on the pen. They are drawn with the built-in 5x7 bitmap font, so they stay
+  legible at 100% scaling, and are skipped on buttons too narrow for them.
+- The hint bar changes with what you are doing: typing text, a popup being open, or an object
+  being selected.
 - Editor keyboard: **Ctrl+C**, **Ctrl+S** and **Ctrl+P** copy, save and print (they did nothing
   before), **Ctrl+Shift+Z** redoes, and the **arrow keys** nudge the selected object by 1 px
   (10 px with Shift) or, with the crop tool, move the captured region.
@@ -40,6 +50,11 @@ internal Rust library crate.
 
 ### Changed
 
+- **Esc steps back one level at a time**: it closes an open popup or discards the text or
+  callout being typed, then cancels a drag, then deselects the selected object, and only then
+  cancels the capture. Esc never deletes annotations.
+- **K now cycles the preset colors** (the palette grew from 6 to 12) and **Shift+K** opens the
+  custom color dialog. K used to open the dialog; right-clicking the color button still does.
 - The selection size readout now sits just above the selection's top-left corner instead of over
   its top-right pixels, scales with the display, and slides inside only when the selection
   touches the top of the screen. Formatting it no longer allocates on every drag frame.
@@ -82,6 +97,8 @@ internal Rust library crate.
 
 ### Fixed
 
+- A drawing helper no longer panics when asked to fill a rectangle that lies entirely off the
+  right edge of the screen.
 - On high-DPI displays the editor's resize handles, their hit areas, the tooltips and the
   shortcut hint bar stayed at their 96 DPI size. They now scale with the display like the
   toolbar. The hint bar also no longer covers the toolbar's bottom row when the selection fills

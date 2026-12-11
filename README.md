@@ -93,14 +93,15 @@ After selecting a region, annotations remain editable until export.
 | `D` | Eraser tool; click an object to delete it |
 | `Delete` | Delete the selected object |
 | `G` | Crop the captured region |
-| `I`, `K` | Eyedropper, custom color picker |
+| `I` | Eyedropper |
+| `K` / `Shift+K` | Cycle the preset colors / open the custom color dialog |
 | `U` / `Ctrl+Z` | Undo |
 | `Y` / `Ctrl+Y` / `Ctrl+Shift+Z` | Redo |
 | `X` | Clear annotations |
 | `S`, `C`, `O` (or `Ctrl+S`, `Ctrl+C`, `Ctrl+P`) | Save As, copy, print |
 | Arrow keys | Nudge the selected object by 1 px (10 px with `Shift`); with the crop tool, move the captured region |
 | `Enter` | Copy |
-| `Escape` | Cancel the active edit or capture |
+| `Escape` | Step back: close a popup or discard the text being typed, then cancel a drag, then deselect the selected object, and only then cancel the capture |
 
 Secure redaction is flattened into opaque black pixels in the exported image. Pixelation is also
 applied directly to exported pixels rather than stored as a removable overlay.
