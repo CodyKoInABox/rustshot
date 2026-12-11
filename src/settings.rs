@@ -21,12 +21,15 @@ use rustshot::config::{
     Config, ConfigValidationError, MonitorScope, PngCompression, ScreenshotFormat, Shortcut,
     ShortcutBinding, TrayLeftClick, CURRENT_CONFIG_VERSION,
 };
-use rustshot::layout::{Cell, EditStyle, Group, Kind, Row, Section, Spec, Width};
+use rustshot::layout::{Cell, EditStyle, Group, Kind, Row, Section, Spec, Width, COLUMN_GAP};
 use rustshot::platform::windows::autostart;
 use windows::{
     core::{Error as WindowsError, PCWSTR},
     Win32::{
-        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Graphics::Gdi::{
+            GetSysColorBrush, SetBkMode, SetTextColor, COLOR_3DFACE, HDC, TRANSPARENT,
+        },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Controls::{CheckDlgButton, IsDlgButtonChecked, BST_CHECKED, BST_UNCHECKED, EM_SETSEL},
@@ -39,8 +42,9 @@ use windows::{
                 SetWindowLongPtrW, ShowWindow, CBN_SELCHANGE, CB_ADDSTRING, CB_GETCURSEL,
                 CB_SETCURSEL, DLGC_WANTALLKEYS, GWLP_USERDATA, IDYES, MB_DEFBUTTON2, MB_ICONERROR,
                 MB_ICONWARNING, MB_OK, MB_YESNO, SW_RESTORE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND,
-                WM_GETDLGCODE, WM_INITDIALOG, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_NCDESTROY,
-                WM_SETFOCUS, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
+                WM_CTLCOLORSTATIC, WM_GETDLGCODE, WM_INITDIALOG, WM_KEYDOWN, WM_KEYUP,
+                WM_KILLFOCUS, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETFOCUS, WM_SYSCHAR, WM_SYSKEYDOWN,
+                WM_SYSKEYUP, WM_VSCROLL,
             },
         },
     },
@@ -72,6 +76,16 @@ const IDC_REGION_AUTO_COPY: i32 = 1015;
 const IDC_REGION_AUTOSAVE: i32 = 1016;
 const IDC_LAUNCH_AT_STARTUP: i32 = 1017;
 const IDC_TRAY_LEFT_CLICK: i32 = 1018;
+const IDC_FULLSCREEN_RESET: i32 = 1019;
+const IDC_REGION_RESET: i32 = 1020;
+const IDC_SHORTCUT_HINT: i32 = 1021;
+const IDC_CLIPBOARD_FILE: i32 = 1022;
+const BN_CLICKED_CODE: u32 = 0;
+const FOCUS_NOTIFICATIONS: [u32; 3] = [3, 6, 0x100];
+const WARNING_COLOR: COLORREF = COLORREF(0x0020_20b0);
+const SHORTCUT_HELP: &str = "Press the key combination you want, then release it, for example Ctrl+Shift+Backspace. Press Tab to move on.";
+const PNG_HELP: &str = "PNG is lossless; compression only changes speed and file size.";
+const JPEG_HELP: &str = "JPEG files are smaller but lossy. A higher quality gives larger files.";
 
 const WM_SETTINGS_RESULT: u32 = WM_APP + 41;
 const WM_SETTINGS_FOCUS: u32 = WM_APP + 42;
@@ -141,9 +155,11 @@ const VK_OEM_6: u32 = 0xdd;
 const VK_OEM_7: u32 = 0xde;
 const VK_PLAY: u32 = 0xfa;
 
-const INTERACTIVE_CONTROLS: [i32; 15] = [
+const INTERACTIVE_CONTROLS: [i32; 18] = [
     IDC_FULLSCREEN_SHORTCUT,
+    IDC_FULLSCREEN_RESET,
     IDC_REGION_SHORTCUT,
+    IDC_REGION_RESET,
     IDC_AUTOSAVE_DIRECTORY,
     IDC_BROWSE_DIRECTORY,
     IDC_IMAGE_FORMAT,
@@ -153,13 +169,24 @@ const INTERACTIVE_CONTROLS: [i32; 15] = [
     IDC_INCLUDE_CURSOR,
     IDC_REGION_AUTO_COPY,
     IDC_REGION_AUTOSAVE,
+    IDC_CLIPBOARD_FILE,
     IDC_LAUNCH_AT_STARTUP,
     IDC_TRAY_LEFT_CLICK,
     IDC_RESTORE_DEFAULTS,
     IDOK,
 ];
 
-type ApplyResult = std::result::Result<(), String>;
+/// Why the application refused a settings change.
+#[derive(Debug)]
+pub enum ApplyError {
+    /// Windows would not register the new shortcuts, usually because another
+    /// program already owns one of them. Carries that shortcut when known.
+    ShortcutsRejected(Option<Shortcut>),
+    /// Any other failure, with a message for the user.
+    Failed(String),
+}
+
+type ApplyResult = std::result::Result<(), ApplyError>;
 type SubmitCallback = Arc<dyn Fn(Config, SettingsResponder) + Send>;
 
 /// Thread-safe handle used to focus the single settings dialog instance.
@@ -250,6 +277,8 @@ pub fn run_settings_dialog(
         pending: false,
         fatal_error: None,
         window_handle: window_handle.clone(),
+        notice: None,
+        warning: false,
     };
     // SAFETY: a null module name returns the module containing this executable.
     let module = unsafe { GetModuleHandleW(None) }
@@ -300,6 +329,10 @@ struct DialogState {
     pending: bool,
     fatal_error: Option<String>,
     window_handle: SettingsWindowHandle,
+    /// A message about the shortcuts that stays until the next edit.
+    notice: Option<String>,
+    /// Whether the text under the shortcut fields is currently a warning.
+    warning: bool,
 }
 
 unsafe extern "system" fn settings_dialog_proc(
@@ -343,8 +376,10 @@ unsafe fn settings_dialog_proc_inner(
             .and_then(|()| (*state).frame.place_initially(hwnd))
             .and_then(|()| initialize_controls(hwnd, &initial_config))
             .and_then(|()| initialize_launch_at_startup(hwnd, &mut *state))
-            .and_then(|()| read_snapshot(hwnd))
-        {
+            .and_then(|()| {
+                refresh_shortcut_hint(hwnd, state);
+                read_snapshot(hwnd)
+            }) {
             Ok(snapshot) => (*state).initial_snapshot = Some(snapshot),
             Err(error) => {
                 (*state).fatal_error = Some(format!("{error:#}"));
@@ -377,6 +412,16 @@ unsafe fn settings_dialog_proc_inner(
         WM_COMMAND => {
             let command = low_word(wparam.0);
             let notification = high_word(wparam.0);
+            if FOCUS_NOTIFICATIONS.contains(&notification) && lparam.0 != 0 {
+                (*state)
+                    .frame
+                    .ensure_visible(hwnd, HWND(lparam.0 as *mut core::ffi::c_void));
+                return 1;
+            }
+            // Buttons also report focus loss and similar; only clicks act.
+            if notification != BN_CLICKED_CODE && command != IDC_IMAGE_FORMAT {
+                return 1;
+            }
             match command {
                 IDOK => submit_settings(hwnd, state),
                 IDCANCEL => request_cancel(hwnd, state),
@@ -386,10 +431,24 @@ unsafe fn settings_dialog_proc_inner(
                     }
                     1
                 }
+                IDC_FULLSCREEN_RESET | IDC_REGION_RESET => {
+                    let defaults = Config::default();
+                    let (edit, shortcut) = if command == IDC_REGION_RESET {
+                        (IDC_REGION_SHORTCUT, defaults.region_shortcut)
+                    } else {
+                        (IDC_FULLSCREEN_SHORTCUT, defaults.fullscreen_shortcut)
+                    };
+                    let _ = set_text(hwnd, edit, &shortcut.display_label());
+                    (*state).notice = None;
+                    refresh_shortcut_hint(hwnd, state);
+                    1
+                }
                 IDC_RESTORE_DEFAULTS => {
-                    if let Err(error) = apply_config_to_controls(hwnd, &Config::default())
-                        .and_then(|()| reset_launch_at_startup(hwnd, &*state))
-                    {
+                    (*state).notice = None;
+                    let restored = apply_config_to_controls(hwnd, &Config::default())
+                        .and_then(|()| reset_launch_at_startup(hwnd, &*state));
+                    refresh_shortcut_hint(hwnd, state);
+                    if let Err(error) = restored {
                         show_native_error(
                             hwnd,
                             "Could not restore defaults",
@@ -408,6 +467,26 @@ unsafe fn settings_dialog_proc_inner(
                 }
                 _ => 0,
             }
+        }
+        WM_CTLCOLORSTATIC => {
+            let hint = GetDlgItem(Some(hwnd), IDC_SHORTCUT_HINT).ok();
+            if (*state).warning && hint.is_some_and(|hint| hint.0 as isize == lparam.0) {
+                let dc = HDC(wparam.0 as *mut core::ffi::c_void);
+                let _ = SetTextColor(dc, WARNING_COLOR);
+                SetBkMode(dc, TRANSPARENT);
+                return GetSysColorBrush(COLOR_3DFACE).0 as isize;
+            }
+            0
+        }
+        WM_VSCROLL => {
+            (*state)
+                .frame
+                .scroll_command(hwnd, (wparam.0 & 0xffff) as u32);
+            1
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xffff) as u16 as i16;
+            isize::from((*state).frame.scroll_wheel(hwnd, delta))
         }
         WM_CLOSE => request_cancel(hwnd, state),
         WM_SETTINGS_RESULT => handle_apply_result(hwnd, state),
@@ -448,7 +527,15 @@ unsafe fn submit_settings(hwnd: HWND, state: *mut DialogState) -> isize {
     let candidate = match values.into_config() {
         Ok(candidate) => candidate,
         Err(error) => {
-            show_native_error(hwnd, "Invalid settings", &error.to_string());
+            if matches!(
+                error.control_id,
+                IDC_FULLSCREEN_SHORTCUT | IDC_REGION_SHORTCUT
+            ) {
+                (*state).notice = Some(error.inline_message());
+                refresh_shortcut_hint(hwnd, state);
+            } else {
+                show_native_error(hwnd, "Invalid settings", &error.to_string());
+            }
             let _ = focus_control(hwnd, error.control_id);
             return 1;
         }
@@ -494,7 +581,15 @@ unsafe fn handle_apply_result(hwnd: HWND, state: *mut DialogState) -> isize {
             }
             let _ = EndDialog(hwnd, IDOK as isize);
         }
-        Err(error) => show_native_error(hwnd, "Could not save settings", &error),
+        Err(ApplyError::ShortcutsRejected(offender)) => {
+            let (message, focus) = rejected_shortcut_notice(hwnd, offender.as_ref());
+            (*state).notice = Some(message);
+            refresh_shortcut_hint(hwnd, state);
+            let _ = focus_control(hwnd, focus);
+        }
+        Err(ApplyError::Failed(error)) => {
+            show_native_error(hwnd, "Could not save settings", &error);
+        }
     }
     1
 }
@@ -638,6 +733,75 @@ unsafe fn shortcut_edit_proc_inner(
     DefSubclassProc(hwnd, message, wparam, lparam)
 }
 
+/// Picks the text for the line under the shortcut fields: a sticky notice,
+/// then a duplicate warning, then the normal instructions. The second value
+/// says whether it is a warning.
+fn shortcut_message(
+    notice: Option<&str>,
+    fullscreen: Option<&Shortcut>,
+    region: Option<&Shortcut>,
+) -> (String, bool) {
+    if let Some(notice) = notice {
+        return (notice.to_owned(), true);
+    }
+    if let (Some(fullscreen), Some(region)) = (fullscreen, region) {
+        if fullscreen == region {
+            return (
+                format!(
+                    "Both shortcuts are {}. Choose a different combination for one of them.",
+                    fullscreen.display_label()
+                ),
+                true,
+            );
+        }
+    }
+    (SHORTCUT_HELP.to_owned(), false)
+}
+
+unsafe fn refresh_shortcut_hint(hwnd: HWND, state: *mut DialogState) {
+    let parse = |control_id| {
+        read_text(hwnd, control_id)
+            .ok()
+            .and_then(|text| Shortcut::from_label(&text).ok())
+    };
+    let (message, warning) = shortcut_message(
+        (*state).notice.as_deref(),
+        parse(IDC_FULLSCREEN_SHORTCUT).as_ref(),
+        parse(IDC_REGION_SHORTCUT).as_ref(),
+    );
+    (*state).warning = warning;
+    let _ = set_text(hwnd, IDC_SHORTCUT_HINT, &message);
+}
+
+/// Words the warning for shortcuts Windows refused, and picks the field to
+/// focus: the one holding the offending combination when it is known.
+fn rejected_shortcut_notice(hwnd: HWND, offender: Option<&Shortcut>) -> (String, i32) {
+    let Some(offender) = offender else {
+        return (
+            "Windows would not register these shortcuts. Another app may already use one of them. Choose a different combination.".to_owned(),
+            IDC_FULLSCREEN_SHORTCUT,
+        );
+    };
+    let holds = |control_id| {
+        read_text(hwnd, control_id)
+            .ok()
+            .and_then(|text| Shortcut::from_label(&text).ok())
+            .is_some_and(|shortcut| shortcut == *offender)
+    };
+    let focus = if holds(IDC_REGION_SHORTCUT) && !holds(IDC_FULLSCREEN_SHORTCUT) {
+        IDC_REGION_SHORTCUT
+    } else {
+        IDC_FULLSCREEN_SHORTCUT
+    };
+    (
+        format!(
+            "{} is already used by another app or by Windows. Choose a different combination.",
+            offender.display_label()
+        ),
+        focus,
+    )
+}
+
 unsafe fn focused_shortcut_control(dialog: HWND) -> Option<(HWND, i32)> {
     let focused = GetFocus();
     [IDC_FULLSCREEN_SHORTCUT, IDC_REGION_SHORTCUT]
@@ -677,16 +841,20 @@ unsafe fn record_shortcut_key_with_modifiers(
     let extended = lparam.0 & EXTENDED_KEY_MASK != 0;
     match shortcut_from_virtual_key(virtual_key, extended, modifiers) {
         Some(shortcut) => {
-            let _ = set_text(dialog, control_id, shortcut.as_str());
-            let _ = set_text(dialog, IDC_SETTINGS_STATUS, "");
+            let _ = set_text(dialog, control_id, &shortcut.display_label());
+            let state = dialog_state(dialog);
+            if !state.is_null() {
+                (*state).notice = None;
+                refresh_shortcut_hint(dialog, state);
+            }
             let _ = SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
         }
         None => {
-            let _ = set_text(
-                dialog,
-                IDC_SETTINGS_STATUS,
-                "That key cannot be used as a shortcut.",
-            );
+            let state = dialog_state(dialog);
+            if !state.is_null() {
+                (*state).notice = Some("That key cannot be used as a shortcut.".to_owned());
+                refresh_shortcut_hint(dialog, state);
+            }
         }
     }
     true
@@ -901,6 +1069,7 @@ fn apply_config_to_controls(hwnd: HWND, config: &Config) -> Result<()> {
     for (control_id, checked) in [
         (IDC_REGION_AUTO_COPY, values.region_auto_copy),
         (IDC_REGION_AUTOSAVE, values.region_autosave),
+        (IDC_CLIPBOARD_FILE, values.clipboard_include_file),
     ] {
         unsafe {
             CheckDlgButton(
@@ -929,6 +1098,8 @@ fn read_settings_values(hwnd: HWND, current: &Config) -> Result<SettingsValues> 
     let region_auto_copy =
         unsafe { IsDlgButtonChecked(hwnd, IDC_REGION_AUTO_COPY) } == BST_CHECKED.0;
     let region_autosave = unsafe { IsDlgButtonChecked(hwnd, IDC_REGION_AUTOSAVE) } == BST_CHECKED.0;
+    let clipboard_include_file =
+        unsafe { IsDlgButtonChecked(hwnd, IDC_CLIPBOARD_FILE) } == BST_CHECKED.0;
 
     Ok(SettingsValues {
         fullscreen_shortcut,
@@ -942,11 +1113,11 @@ fn read_settings_values(hwnd: HWND, current: &Config) -> Result<SettingsValues> 
         include_cursor,
         region_auto_copy,
         region_autosave,
-        // Not shown in the dialog yet; carried through unchanged.
-        clipboard_include_file: current.clipboard_include_file,
+        clipboard_include_file,
         last_editor_tool: current.last_editor_tool,
         editor_color: current.editor_color,
         editor_stroke_width: current.editor_stroke_width,
+        first_run_tip_shown: current.first_run_tip_shown,
     })
 }
 
@@ -967,13 +1138,14 @@ struct SettingsValues {
     last_editor_tool: rustshot::config::EditorTool,
     editor_color: rustshot::config::RgbColor,
     editor_stroke_width: u8,
+    first_run_tip_shown: bool,
 }
 
 impl SettingsValues {
     fn from_config(config: &Config) -> Self {
         Self {
-            fullscreen_shortcut: config.fullscreen_shortcut.to_string(),
-            region_shortcut: config.region_shortcut.to_string(),
+            fullscreen_shortcut: config.fullscreen_shortcut.display_label(),
+            region_shortcut: config.region_shortcut.display_label(),
             autosave_directory: config.autosave_directory.clone(),
             image_format_index: usize::from(config.image_format == ScreenshotFormat::Jpeg),
             jpeg_quality: config.jpeg_quality.to_string(),
@@ -995,17 +1167,19 @@ impl SettingsValues {
             last_editor_tool: config.last_editor_tool,
             editor_color: config.editor_color,
             editor_stroke_width: config.editor_stroke_width,
+            first_run_tip_shown: config.first_run_tip_shown,
         }
     }
 
     fn into_config(self) -> std::result::Result<Config, SettingsInputError> {
-        let fullscreen_shortcut = Shortcut::new(&self.fullscreen_shortcut).map_err(|error| {
-            SettingsInputError::new(
-                IDC_FULLSCREEN_SHORTCUT,
-                format!("Full-screen shortcut is invalid.\n\n{error}"),
-            )
-        })?;
-        let region_shortcut = Shortcut::new(&self.region_shortcut).map_err(|error| {
+        let fullscreen_shortcut =
+            Shortcut::from_label(&self.fullscreen_shortcut).map_err(|error| {
+                SettingsInputError::new(
+                    IDC_FULLSCREEN_SHORTCUT,
+                    format!("Full-screen shortcut is invalid.\n\n{error}"),
+                )
+            })?;
+        let region_shortcut = Shortcut::from_label(&self.region_shortcut).map_err(|error| {
             SettingsInputError::new(
                 IDC_REGION_SHORTCUT,
                 format!("Region shortcut is invalid.\n\n{error}"),
@@ -1076,6 +1250,7 @@ impl SettingsValues {
             editor_color: self.editor_color,
             editor_stroke_width: self.editor_stroke_width,
             tray_left_click,
+            first_run_tip_shown: self.first_run_tip_shown,
         };
         config.validate().map_err(|error| {
             let control_id = match &error {
@@ -1103,6 +1278,15 @@ struct SettingsInputError {
 }
 
 impl SettingsInputError {
+    /// The last paragraph of the message, short enough for the inline line.
+    fn inline_message(&self) -> String {
+        self.message
+            .rsplit("\n\n")
+            .next()
+            .unwrap_or(&self.message)
+            .to_owned()
+    }
+
     fn new(control_id: i32, message: impl Into<String>) -> Self {
         Self {
             control_id,
@@ -1132,6 +1316,7 @@ struct ControlSnapshot {
     include_cursor: u32,
     region_auto_copy: u32,
     region_autosave: u32,
+    clipboard_include_file: u32,
     launch_at_startup: u32,
 }
 
@@ -1171,6 +1356,7 @@ fn read_snapshot(hwnd: HWND) -> Result<ControlSnapshot> {
         include_cursor: unsafe { IsDlgButtonChecked(hwnd, IDC_INCLUDE_CURSOR) },
         region_auto_copy: unsafe { IsDlgButtonChecked(hwnd, IDC_REGION_AUTO_COPY) },
         region_autosave: unsafe { IsDlgButtonChecked(hwnd, IDC_REGION_AUTOSAVE) },
+        clipboard_include_file: unsafe { IsDlgButtonChecked(hwnd, IDC_CLIPBOARD_FILE) },
         launch_at_startup: unsafe { IsDlgButtonChecked(hwnd, IDC_LAUNCH_AT_STARTUP) },
     })
 }
@@ -1244,7 +1430,11 @@ fn update_codec_control_state(hwnd: HWND) -> Result<()> {
     set_control_enabled(hwnd, IDC_JPEG_QUALITY_LABEL, !png_selected)?;
     set_control_enabled(hwnd, IDC_PNG_COMPRESSION, png_selected)?;
     set_control_enabled(hwnd, IDC_PNG_COMPRESSION_LABEL, png_selected)?;
-    set_control_enabled(hwnd, IDC_PNG_HELP, png_selected)
+    set_text(
+        hwnd,
+        IDC_PNG_HELP,
+        if png_selected { PNG_HELP } else { JPEG_HELP },
+    )
 }
 
 fn normalize_hidden_quality(hwnd: HWND) -> Result<()> {
@@ -1453,6 +1643,8 @@ const SETTINGS_TITLE: &str = "RustShot Settings";
 const LABEL_WIDTH: i32 = 96;
 const FIELD_WIDTH: i32 = 104;
 const BUTTON_WIDTH: i32 = 58;
+const RESET_WIDTH: i32 = 42;
+const COMBO_WIDTH: i32 = 143;
 
 /// Dialog layout in dialog units. Add a row here and everything below it
 /// moves; nothing is positioned by hand. Every mnemonic letter is unique.
@@ -1476,7 +1668,7 @@ fn settings_spec() -> Spec {
                     )]),
                     Row(vec![
                         label("&Tray icon left-click:"),
-                        fixed(IDC_TRAY_LEFT_CLICK, Kind::Combo, "", 143),
+                        fixed(IDC_TRAY_LEFT_CLICK, Kind::Combo, "", COMBO_WIDTH),
                     ]),
                 ],
             }),
@@ -1486,18 +1678,16 @@ fn settings_spec() -> Spec {
                     Row(vec![
                         label("&Full-screen autosave:"),
                         fill(IDC_FULLSCREEN_SHORTCUT, Kind::Edit(recorder), ""),
+                        fixed(IDC_FULLSCREEN_RESET, Kind::Button, "Reset", RESET_WIDTH),
                     ]),
                     Row(vec![
                         label("&Region selection:"),
                         fill(IDC_REGION_SHORTCUT, Kind::Edit(recorder), ""),
+                        fixed(IDC_REGION_RESET, Kind::Button, "Reset", RESET_WIDTH),
                     ]),
                     Row(vec![
                         indent(),
-                        fill(
-                            0,
-                            Kind::Hint(2),
-                            "Press the key combination you want, then release it, for example Ctrl+Shift+Backspace. Press Tab to move on.",
-                        ),
+                        fill(IDC_SHORTCUT_HINT, Kind::Hint(2), SHORTCUT_HELP),
                     ]),
                 ],
             }),
@@ -1506,17 +1696,34 @@ fn settings_spec() -> Spec {
                 rows: vec![
                     Row(vec![
                         label("Full-screen scop&e:"),
-                        fixed(IDC_MONITOR_SCOPE, Kind::Combo, "", 143),
+                        fixed(IDC_MONITOR_SCOPE, Kind::Combo, "", COMBO_WIDTH),
                         fill(IDC_INCLUDE_CURSOR, Kind::Check, "&Include mouse cursor"),
                     ]),
+                    // The first check box is as wide as label + field above, so
+                    // the second one starts in the same column as "Include mouse cursor".
                     Row(vec![
-                        fill(IDC_REGION_AUTO_COPY, Kind::Check, "&Copy selected region automatically"),
+                        fixed(
+                            IDC_REGION_AUTO_COPY,
+                            Kind::Check,
+                            "&Copy selected region automatically",
+                            LABEL_WIDTH + COLUMN_GAP + COMBO_WIDTH,
+                        ),
                         fill(IDC_REGION_AUTOSAVE, Kind::Check, "Save selected region &automatically"),
                     ]),
                     Row(vec![fill(
                         0,
                         Kind::Hint(1),
                         "Either automatic action finishes right after you select a region and skips the editor.",
+                    )]),
+                    Row(vec![fill(
+                        IDC_CLIPBOARD_FILE,
+                        Kind::Check,
+                        "Also copy as a file, for pastin&g into Explorer",
+                    )]),
+                    Row(vec![fill(
+                        0,
+                        Kind::Hint(1),
+                        "Some apps will attach the file instead of pasting the image.",
                     )]),
                 ],
             }),
@@ -1575,6 +1782,7 @@ mod tests {
             IDC_JPEG_QUALITY_LABEL,
             IDC_PNG_COMPRESSION_LABEL,
             IDC_PNG_HELP,
+            IDC_SHORTCUT_HINT,
             IDCANCEL,
         ]) {
             assert!(ids.contains(&id), "control {id} is missing from the layout");
@@ -1779,6 +1987,7 @@ mod tests {
             editor_color: rustshot::config::RgbColor::new(12, 34, 56),
             editor_stroke_width: 3,
             tray_left_click: TrayLeftClick::FullScreen,
+            first_run_tip_shown: true,
         };
 
         let actual = SettingsValues::from_config(&expected)
@@ -1795,6 +2004,44 @@ mod tests {
         values.jpeg_quality = "101".to_owned();
 
         assert!(values.into_config().is_err());
+    }
+
+    #[test]
+    fn shortcut_hint_prefers_notice_then_duplicates_then_instructions() {
+        let a = Shortcut::new("control+shift+F10").unwrap();
+        let b = Shortcut::new("control+shift+F11").unwrap();
+        let (text, warning) = shortcut_message(None, Some(&a), Some(&b));
+        assert_eq!(text, SHORTCUT_HELP);
+        assert!(!warning);
+
+        let (text, warning) = shortcut_message(None, Some(&a), Some(&a));
+        assert!(text.contains("Ctrl+Shift+F10") && warning, "{text}");
+
+        assert_eq!(
+            shortcut_message(Some("note"), Some(&a), Some(&a)),
+            ("note".to_owned(), true)
+        );
+    }
+
+    #[test]
+    fn shortcut_fields_show_the_friendly_form_and_still_save_the_stored_form() {
+        let values = SettingsValues::from_config(&Config::default());
+        assert_eq!(values.region_shortcut, "Ctrl+Shift+F10");
+        let saved = values.into_config().expect("valid settings");
+        assert_eq!(saved.region_shortcut, Config::default().region_shortcut);
+        assert_eq!(
+            saved.fullscreen_shortcut,
+            Config::default().fullscreen_shortcut
+        );
+    }
+
+    #[test]
+    fn inline_message_drops_the_modal_heading() {
+        let error = SettingsInputError::new(
+            IDC_REGION_SHORTCUT,
+            "Settings are invalid.\n\nBoth are the same",
+        );
+        assert_eq!(error.inline_message(), "Both are the same");
     }
 
     #[test]
