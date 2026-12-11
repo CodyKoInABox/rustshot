@@ -31,6 +31,19 @@ under *Unreleased* in the [changelog](CHANGELOG.md), such as the clipboard fixes
 startup, and the redesigned Settings and tray, ship with the next release. No installer is required: extract the ZIP and run
 `rustshot.exe` on Windows 10 or Windows 11.
 
+## What's new since v1.0.0
+
+These changes are on `main` and ship with the next release:
+
+- Copy puts a PNG and a classic bitmap on the clipboard, which fixes screenshots that pasted
+  transparent, flipped, or shifted ([#5](https://github.com/CodyKoInABox/rustshot/issues/5)).
+  Optionally, it can also offer the screenshot as a file.
+- Optional launch at Windows startup.
+- Redesigned Settings dialog and tray menu, with quick toggles and a configurable left-click action.
+- Faster PNG saving, and faster release builds overall.
+
+See the [changelog](CHANGELOG.md) for details.
+
 ## Highlights
 
 - Full-screen capture for the monitor under the pointer or the complete virtual desktop.
