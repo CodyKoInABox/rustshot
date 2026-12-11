@@ -82,20 +82,6 @@ pub enum OverlayOutcome {
     Error(String),
 }
 
-/// What the persistent presentation buffer holds after the previous draw.
-///
-/// Softbuffer keeps the Windows DIB between presents, so the selection phase
-/// only repaints the area that changed since the last frame.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum BufferState {
-    /// Unknown contents: the next draw repaints everything.
-    Unknown,
-    /// The dimmed source, plus selection decorations inside this rectangle.
-    Selection(Option<raster::Rect>),
-    /// The editor frame described by `Overlay::editor_ops`.
-    Editor,
-}
-
 /// Owns the temporary screen-sized window and one active edit session.
 pub struct Overlay {
     window: Rc<Window>,
@@ -111,13 +97,17 @@ pub struct Overlay {
     finish_after_selection: bool,
     hovered_button: Option<ToolbarButton>,
     hovered_item: Option<PopupItem>,
-    buffer_state: BufferState,
-    /// Set when only a selection-phase pointer move requested the redraw, so
+    /// Whether the presentation buffer still holds the frame described by
+    /// `frame_ops`. Softbuffer keeps the Windows DIB between presents, so the
+    /// next frame can repaint just what differs. False means unknown contents.
+    buffer_valid: bool,
+    /// Set when only a pointer move or typing requested the redraw, so
     /// presenting just the changed area is enough.
     damage_only: bool,
-    /// Display list of the editor frame in the buffer, diffed against the next
-    /// frame's to find the pixels to repaint (see the `paint` module).
-    editor_ops: Vec<paint::PaintOp>,
+    /// Display list of the frame in the buffer (selection or editor), diffed
+    /// against the next frame's to find the pixels to repaint (see the `paint`
+    /// module).
+    frame_ops: Vec<paint::PaintOp>,
     /// The display list before that, kept only to reuse its allocation.
     spare_ops: Vec<paint::PaintOp>,
     /// Window snapping: the windows captured when the overlay opened plus hover/click state.
@@ -196,9 +186,9 @@ impl Overlay {
             finish_after_selection,
             hovered_button: None,
             hovered_item: None,
-            buffer_state: BufferState::Unknown,
+            buffer_valid: false,
             damage_only: false,
-            editor_ops: Vec::new(),
+            frame_ops: Vec::new(),
             spare_ops: Vec::new(),
             snap: SnapState::new(snap),
             realign_attempts: 0,
@@ -291,7 +281,7 @@ impl Overlay {
                 if let Some(editor) = &mut self.editor {
                     editor.ui_scale = scale;
                 }
-                self.buffer_state = BufferState::Unknown;
+                self.buffer_valid = false;
                 self.window.request_redraw();
                 OverlayOutcome::None
             }
@@ -1028,59 +1018,40 @@ impl Overlay {
             .buffer_mut()
             .map_err(|error| anyhow::anyhow!("could not access the overlay buffer: {error}"))?;
         let damage_only = std::mem::take(&mut self.damage_only);
-        let previous = if buffer.age() == 0 {
-            BufferState::Unknown
-        } else {
-            self.buffer_state
-        };
-
-        if let Some(editor) = &self.editor {
+        let reusable = self.buffer_valid && buffer.age() != 0;
+        let previous_ops = reusable.then_some(&self.frame_ops[..]);
+        let spare = std::mem::take(&mut self.spare_ops);
+        let scale = self.window.scale_factor();
+        let (ops, damage) = if let Some(editor) = &self.editor {
             let view = EditorView {
                 source: &self.source,
                 editor,
                 hovered_button: self.hovered_button,
                 hovered_item: self.hovered_item,
-                scale: self.window.scale_factor(),
+                scale,
             };
-            let previous_ops = (previous == BufferState::Editor).then_some(&self.editor_ops[..]);
-            let spare = std::mem::take(&mut self.spare_ops);
-            let (ops, damage) =
-                render_editor_frame(&mut buffer, width, height, &view, previous_ops, spare);
-            self.spare_ops = std::mem::replace(&mut self.editor_ops, ops);
-            self.buffer_state = BufferState::Editor;
-            if damage_only && previous == BufferState::Editor {
-                let damage: Vec<softbuffer::Rect> = damage
-                    .rects()
-                    .filter_map(|area| softbuffer_rect(clip_area(area)?))
-                    .collect();
-                return buffer
-                    .present_with_damage(&damage)
-                    .map_err(|error| anyhow::anyhow!("could not present the overlay: {error}"));
-            }
+            render_editor_frame(&mut buffer, width, height, &view, previous_ops, spare)
         } else {
-            let selection = pending;
-            let content = draw_selection_phase(
-                &mut buffer,
-                &self.source,
-                selection,
-                previous,
-                self.window.scale_factor(),
-            );
-            self.buffer_state = BufferState::Selection(content);
-            if let (true, BufferState::Selection(before)) = (damage_only, previous) {
-                let damage: Vec<softbuffer::Rect> = match (before, content) {
-                    (Some(a), Some(b)) => vec![a.union(b)],
-                    (one, other) => one.or(other).into_iter().collect(),
-                }
-                .into_iter()
-                .filter_map(softbuffer_rect)
-                .collect();
-                return buffer
-                    .present_with_damage(&damage)
-                    .map_err(|error| anyhow::anyhow!("could not present the overlay: {error}"));
-            }
-        }
+            let view = SelectionView {
+                source: &self.source,
+                selection: pending,
+                scale,
+            };
+            render_selection_frame(&mut buffer, width, height, &view, previous_ops, spare)
+        };
+        self.spare_ops = std::mem::replace(&mut self.frame_ops, ops);
+        self.buffer_valid = true;
 
+        if damage_only && reusable {
+            // Only the damaged rectangles changed since the last present.
+            let damage: Vec<softbuffer::Rect> = damage
+                .rects()
+                .filter_map(|area| softbuffer_rect(clip_area(area)?))
+                .collect();
+            return buffer
+                .present_with_damage(&damage)
+                .map_err(|error| anyhow::anyhow!("could not present the overlay: {error}"));
+        }
         buffer
             .present()
             .map_err(|error| anyhow::anyhow!("could not present the overlay: {error}"))?;
@@ -1097,13 +1068,7 @@ struct EditorView<'a> {
     scale: f64,
 }
 
-/// Brings `buffer` up to date with the editor frame and returns the frame's
-/// display list plus the area repainted.
-///
-/// `previous` is the display list of what `buffer` holds, or `None` to
-/// repaint everything. Only pixels some changed drawing call touches are
-/// repainted, so a pen segment, hover change or shape preview costs about its
-/// own size instead of the screen. `spare` is reused for the new list.
+/// Brings `buffer` up to date with the editor frame; see [render_frame].
 fn render_editor_frame(
     buffer: &mut [u32],
     width: u32,
@@ -1112,7 +1077,43 @@ fn render_editor_frame(
     previous: Option<&[paint::PaintOp]>,
     spare: Vec<paint::PaintOp>,
 ) -> (Vec<paint::PaintOp>, paint::Damage) {
-    let ops = paint::record(spare, || paint_editor(buffer, width, height, view));
+    render_frame(buffer, width, height, previous, spare, |buffer| {
+        paint_editor(buffer, width, height, view);
+    })
+}
+
+/// Brings `buffer` up to date with the selection phase; see [render_frame].
+fn render_selection_frame(
+    buffer: &mut [u32],
+    width: u32,
+    height: u32,
+    view: &SelectionView<'_>,
+    previous: Option<&[paint::PaintOp]>,
+    spare: Vec<paint::PaintOp>,
+) -> (Vec<paint::PaintOp>, paint::Damage) {
+    render_frame(buffer, width, height, previous, spare, |buffer| {
+        paint_selection(buffer, width, height, view);
+    })
+}
+
+/// Runs `paint`, which draws a whole frame, so that only what changed since
+/// the frame described by `previous` is repainted. Returns the new frame's
+/// display list plus the areas repainted.
+///
+/// `previous` is the display list of what `buffer` holds, or `None` to
+/// repaint everything. Only pixels some changed drawing call touches are
+/// repainted, so a pen segment, hover change, shape preview or selection
+/// resize costs about its own size instead of the screen. `spare` is
+/// reused for the new list.
+fn render_frame(
+    buffer: &mut [u32],
+    width: u32,
+    height: u32,
+    previous: Option<&[paint::PaintOp]>,
+    spare: Vec<paint::PaintOp>,
+    paint: impl Fn(&mut [u32]),
+) -> (Vec<paint::PaintOp>, paint::Damage) {
+    let ops = paint::record(spare, || paint(buffer));
     let Some(screen) = Clip::screen(width, height) else {
         return (ops, paint::Damage::default());
     };
@@ -1121,9 +1122,33 @@ fn render_editor_frame(
         None => paint::Damage::everything(Some(screen)),
     };
     for area in damage.rects() {
-        paint::paint_clipped(area, || paint_editor(buffer, width, height, view));
+        paint::paint_clipped(area, || paint(buffer));
     }
     (ops, damage)
+}
+
+/// What the selection phase depends on: the frozen screen and the rectangle
+/// being dragged out or highlighted, if any.
+struct SelectionView<'a> {
+    source: &'a Frame,
+    selection: Option<PixelRect>,
+    scale: f64,
+}
+
+/// Paints the whole selection phase through the drawing primitives: the dimmed
+/// screen, then the selection shown undimmed with its border and size readout.
+fn paint_selection(buffer: &mut [u32], width: u32, height: u32, view: &SelectionView<'_>) {
+    let overpainted = view
+        .selection
+        .and_then(|selection| selection_bounds(view.source, selection))
+        .and_then(clip_area);
+    draw_dimmed_background(buffer, view.source, None, overpainted);
+    let Some(selection) = view.selection else {
+        return;
+    };
+    blit_region_undimmed(buffer, view.source, selection);
+    draw_border(buffer, width, height, selection, 0x00ff_ffff);
+    draw_dimensions(buffer, width, height, selection, view.scale);
 }
 
 /// The on-screen part of a clip as a buffer rectangle.
@@ -1152,7 +1177,7 @@ fn paint_editor(buffer: &mut [u32], width: u32, height: u32, view: &EditorView<'
     } else {
         None
     };
-    draw_dimmed_background(buffer, view.source, covered);
+    draw_dimmed_background(buffer, view.source, covered, None);
     if editor.crop_gesture.is_some() {
         blit_region_undimmed(buffer, view.source, selection);
     }
@@ -2846,19 +2871,17 @@ fn source_area(source: &Frame) -> (usize, usize) {
     )
 }
 
-fn pixel_rect_area(rect: PixelRect, width: usize, height: usize) -> Option<raster::Rect> {
-    raster::Rect::from_edges_clipped(
-        i64::from(rect.x),
-        i64::from(rect.y),
-        i64::from(rect.right()),
-        i64::from(rect.bottom()),
-        width,
-        height,
-    )
-}
-
 /// Dims the whole captured monitor into `buffer`, leaving `skip` untouched.
-fn draw_dimmed_background(buffer: &mut [u32], source: &Frame, skip: Option<raster::Rect>) {
+/// Paints the source darkened. [skip] is part of the call's identity: the area is
+/// not dimmed because something else owns it. [overpainted] is only an
+/// optimization: a later call paints over that area, so dimming it first would be
+/// wasted work and the call looks the same either way.
+fn draw_dimmed_background(
+    buffer: &mut [u32],
+    source: &Frame,
+    skip: Option<raster::Rect>,
+    overpainted: Option<raster::Rect>,
+) {
     let (width, height) = source_area(source);
     let Some(screen) = Clip::screen(source.width(), source.height()) else {
         return;
@@ -2867,6 +2890,7 @@ fn draw_dimmed_background(buffer: &mut [u32], source: &Frame, skip: Option<raste
     if paint::record_op(Some(screen), false, ("dim", skip_key)) {
         return;
     }
+    let skip = skip.or(overpainted);
     let Some(area) = paint::clip().intersect(screen) else {
         return;
     };
@@ -2938,52 +2962,6 @@ fn presentation_area(editor: &Editor, width: u32, height: u32) -> Option<raster:
     )
 }
 
-/// Renders the selection phase incrementally.
-///
-/// `previous` describes what the buffer already holds. Only the previous
-/// decoration area is restored to the dimmed source before the new selection
-/// is drawn. Returns the area that now differs from the dimmed background.
-fn draw_selection_phase(
-    buffer: &mut [u32],
-    source: &Frame,
-    selection: Option<PixelRect>,
-    previous: BufferState,
-    scale: f64,
-) -> Option<raster::Rect> {
-    let (width, height) = source_area(source);
-    match previous {
-        BufferState::Unknown | BufferState::Editor => {
-            draw_dimmed_background(buffer, source, None);
-        }
-        BufferState::Selection(Some(area)) => {
-            raster::dim_rgba_rect(buffer, source.rgba(), width, area, DIM_BRIGHTNESS);
-        }
-        BufferState::Selection(None) => {}
-    }
-    let selection = selection?;
-    blit_region_undimmed(buffer, source, selection);
-    draw_border(
-        buffer,
-        source.width(),
-        source.height(),
-        selection,
-        0x00ffffff,
-    );
-    let label = draw_dimensions(buffer, source.width(), source.height(), selection, scale);
-    let label = raster::Rect::from_edges_clipped(
-        i64::from(label.x),
-        i64::from(label.y),
-        i64::from(label.x) + i64::from(label.width),
-        i64::from(label.y) + i64::from(label.height),
-        width,
-        height,
-    );
-    match (pixel_rect_area(selection, width, height), label) {
-        (Some(selection), Some(label)) => Some(selection.union(label)),
-        (one, other) => one.or(other),
-    }
-}
-
 fn softbuffer_rect(rect: raster::Rect) -> Option<softbuffer::Rect> {
     Some(softbuffer::Rect {
         x: u32::try_from(rect.x).ok()?,
@@ -2993,34 +2971,19 @@ fn softbuffer_rect(rect: raster::Rect) -> Option<softbuffer::Rect> {
     })
 }
 
-/// Tile size, in pixels, of the recorded calls that show the region undimmed.
-const UNDIM_TILE: i32 = 64;
+/// The part of the region that is on the source's screen.
+fn selection_bounds(source: &Frame, region: PixelRect) -> Option<Clip> {
+    Clip::from_edges(region.x, region.y, region.right(), region.bottom())
+        .zip(Clip::screen(source.width(), source.height()))
+        .and_then(|(region, screen)| region.intersect(screen))
+}
 
 fn blit_region_undimmed(buffer: &mut [u32], source: &Frame, region: PixelRect) {
     let (width, _) = source_area(source);
-    let bounds = Clip::from_edges(region.x, region.y, region.right(), region.bottom())
-        .zip(Clip::screen(source.width(), source.height()))
-        .and_then(|(region, screen)| region.intersect(screen));
-    if paint::is_recording() {
-        // Record fixed tiles rather than one call, so growing the region by a few
-        // pixels only changes (and repaints) the tiles along the moving edges.
-        let Some(bounds) = bounds else {
-            return;
-        };
-        for tile_top in
-            (bounds.top / UNDIM_TILE..=(bounds.bottom - 1) / UNDIM_TILE).map(|row| row * UNDIM_TILE)
-        {
-            for tile_left in (bounds.left / UNDIM_TILE..=(bounds.right - 1) / UNDIM_TILE)
-                .map(|column| column * UNDIM_TILE)
-            {
-                let tile = Clip::from_rect(tile_left, tile_top, UNDIM_TILE, UNDIM_TILE)
-                    .and_then(|tile| tile.intersect(bounds));
-                if let Some(tile) = tile {
-                    let key = ("undim", tile.left, tile.top, tile.right, tile.bottom);
-                    paint::record_op(Some(tile), false, key);
-                }
-            }
-        }
+    let bounds = selection_bounds(source, region);
+    // The region shows the source pixels and nothing else, so a resized region
+    // only needs repainting along the edges that moved.
+    if paint::record_rect_op(bounds, "undim") {
         return;
     }
     let Some(area) = bounds.and_then(|bounds| paint::clip().intersect(bounds)) else {
@@ -4558,6 +4521,21 @@ fn draw_line(
     {
         return;
     }
+    if x0 == x1 || y0 == y1 {
+        // The brush is a square, so a straight horizontal or vertical line is one
+        // rectangle. Painting it whole keeps clipped repaints of long borders cheap.
+        fill_rect(
+            buffer,
+            width,
+            height,
+            x0.min(x1) - radius,
+            y0.min(y1) - radius,
+            (x1 - x0).abs() + radius * 2 + 1,
+            (y1 - y0).abs() + radius * 2 + 1,
+            color,
+        );
+        return;
+    }
     let dx = (x1 - x0).abs();
     let step_x = if x0 < x1 { 1 } else { -1 };
     let dy = -(y1 - y0).abs();
@@ -4565,7 +4543,6 @@ fn draw_line(
     let mut error = dx + dy;
 
     loop {
-        let radius = (thickness.max(1) - 1) / 2;
         fill_rect(
             buffer,
             width,
@@ -4797,46 +4774,6 @@ mod tests {
             );
         }
         buffer
-    }
-
-    fn assert_incremental_matches(scale: f64) {
-        let source = noisy_frame(97, 61);
-        let corners = [
-            ((10, 10), (40, 30)),
-            ((10, 10), (12, 11)),
-            ((96, 60), (97, 61)),
-            ((0, 0), (97, 61)),
-            ((50, 5), (20, 58)),
-            ((0, 59), (90, 61)),
-            ((60, 2), (61, 3)),
-        ];
-        let mut buffer = vec![0xdead_beef; 97 * 61];
-        let mut state = BufferState::Unknown;
-        for step in 0..corners.len() * 2 {
-            let selection = (step % 5 != 4).then(|| {
-                let ((x0, y0), (x1, y1)) = corners[step % corners.len()];
-                PixelRect::between(PixelPoint { x: x0, y: y0 }, PixelPoint { x: x1, y: y1 })
-                    .expect("non-empty selection")
-            });
-            let content = draw_selection_phase(&mut buffer, &source, selection, state, scale);
-            state = BufferState::Selection(content);
-            assert_eq!(
-                buffer,
-                reference_selection_frame(&source, selection, scale),
-                "step {step}"
-            );
-        }
-    }
-
-    #[test]
-    fn incremental_selection_frames_match_full_repaints() {
-        assert_incremental_matches(1.0);
-    }
-
-    #[test]
-    fn incremental_selection_frames_match_full_repaints_on_high_density_displays() {
-        assert_incremental_matches(1.5);
-        assert_incremental_matches(2.0);
     }
 
     #[test]
@@ -5378,7 +5315,7 @@ mod tests {
             26,
         );
         let mut actual = vec![0xdead_beef; 40 * 30];
-        draw_dimmed_background(&mut actual, &source, covered);
+        draw_dimmed_background(&mut actual, &source, covered, None);
         blit_frame(&mut actual, 40, 30, editor.presentation_frame(), 0, 35, 26);
         assert_eq!(actual, expected);
     }
@@ -5802,8 +5739,8 @@ mod tests {
             }
         }
 
-        /// Renders one frame incrementally, asserts it equals a full repaint, and
-        /// returns the area that was repainted.
+        /// Renders one editor frame incrementally, asserts it equals a full
+        /// repaint, and returns the area that was repainted.
         fn frame(
             &mut self,
             editor: &Editor,
@@ -5811,24 +5748,54 @@ mod tests {
             hovered_item: Option<PopupItem>,
             step: &str,
         ) -> paint::Damage {
+            let source = self.source.clone();
             let view = EditorView {
-                source: &self.source,
+                source: &source,
                 editor,
                 hovered_button,
                 hovered_item,
                 scale: self.scale,
             };
-            let (ops, damage) = render_editor_frame(
-                &mut self.buffer,
-                self.width,
-                self.height,
-                &view,
-                self.ops.as_deref(),
-                Vec::new(),
+            let (width, height) = (self.width, self.height);
+            self.check(step, |buffer, previous, spare| {
+                render_editor_frame(buffer, width, height, &view, previous, spare)
+            })
+        }
+
+        /// The same for a selection-phase frame, which is also compared with the
+        /// reference frame that dims the screen, then decorates the selection.
+        fn selection_frame(&mut self, selection: Option<PixelRect>, step: &str) -> paint::Damage {
+            let source = self.source.clone();
+            let view = SelectionView {
+                source: &source,
+                selection,
+                scale: self.scale,
+            };
+            let (width, height) = (self.width, self.height);
+            let damage = self.check(step, |buffer, previous, spare| {
+                render_selection_frame(buffer, width, height, &view, previous, spare)
+            });
+            assert!(
+                self.buffer == reference_selection_frame(&source, selection, self.scale),
+                "at {}x, step {step:?}: the selection frame differs from the reference",
+                self.scale
             );
+            damage
+        }
+
+        fn check(
+            &mut self,
+            step: &str,
+            render: impl Fn(
+                &mut [u32],
+                Option<&[paint::PaintOp]>,
+                Vec<paint::PaintOp>,
+            ) -> (Vec<paint::PaintOp>, paint::Damage),
+        ) -> paint::Damage {
+            let (ops, damage) = render(&mut self.buffer, self.ops.as_deref(), Vec::new());
             self.ops = Some(ops);
             let mut full = vec![0x0012_3456; self.buffer.len()];
-            render_editor_frame(&mut full, self.width, self.height, &view, None, Vec::new());
+            render(&mut full, None, Vec::new());
             if let Some(index) = (0..full.len()).find(|index| full[*index] != self.buffer[*index]) {
                 let width = self.width as usize;
                 panic!(
@@ -6044,6 +6011,94 @@ mod tests {
         frame(&editor, None, None, "redo");
     }
 
+    fn rect(x1: i32, y1: i32, x2: i32, y2: i32) -> Option<PixelRect> {
+        PixelRect::between(PixelPoint { x: x1, y: y1 }, PixelPoint { x: x2, y: y2 })
+    }
+
+    fn run_selection_session(scale: f64) {
+        let source = noisy_frame(960, 600);
+        let screen = 960_i64 * 600;
+        let mut harness = RepaintHarness::new(source, scale);
+        let mut frame = |selection, step: &str| harness.selection_frame(selection, step);
+
+        assert_eq!(frame(None, "first frame").area(), screen);
+        assert_eq!(frame(None, "pointer moves, nothing selected").area(), 0);
+
+        // Drag out a selection from a corner, growing and shrinking it.
+        frame(rect(300, 200, 301, 201), "selection starts");
+        for step in 1..40 {
+            let damage = frame(
+                rect(300, 200, 300 + step * 9, 200 + step * 6),
+                "selection grows",
+            );
+            assert!(damage.area() * 4 < screen, "growing: {damage:?}");
+        }
+        assert_eq!(frame(rect(300, 200, 651, 434), "same size").area(), 0);
+        for step in (1..40).rev() {
+            frame(
+                rect(300, 200, 300 + step * 9, 200 + step * 6),
+                "selection shrinks",
+            );
+        }
+        // The dragged corner crosses the anchor on both axes.
+        for (x, y) in [(250, 150), (100, 50), (200, 120), (500, 400)] {
+            frame(rect(300, 200, x, y), "corner crosses the anchor");
+        }
+        // The readout slides below when the selection touches the top of the
+        // screen, and the selection is clipped at every edge.
+        for (a, b) in [
+            ((100, 0), (400, 300)),
+            ((0, 0), (960, 600)),
+            ((900, 500), (960, 600)),
+            ((0, 590), (50, 600)),
+            ((955, 2), (960, 5)),
+        ] {
+            frame(rect(a.0, a.1, b.0, b.1), "selection at the screen edge");
+        }
+        // A highlighted window replaces the drag, then moves to another window.
+        for window in [
+            rect(60, 40, 500, 380),
+            rect(300, 220, 860, 560),
+            rect(310, 230, 870, 570),
+            rect(100, 100, 120, 110),
+        ] {
+            frame(window, "window highlight");
+        }
+        frame(None, "selection disappears");
+        frame(rect(10, 10, 950, 590), "large selection");
+    }
+
+    #[test]
+    fn incremental_selection_repaint_matches_a_full_repaint_at_1x() {
+        run_selection_session(1.0);
+    }
+
+    #[test]
+    fn incremental_selection_repaint_matches_a_full_repaint_at_1_5x() {
+        run_selection_session(1.5);
+    }
+
+    #[test]
+    fn incremental_selection_repaint_matches_a_full_repaint_at_2x() {
+        run_selection_session(2.0);
+    }
+
+    #[test]
+    fn selection_and_editor_frames_can_follow_each_other_in_one_buffer() {
+        // The overlay keeps one buffer across the phases, so the first editor
+        // frame is diffed against the last selection frame.
+        let source = noisy_frame(960, 600);
+        let mut harness = RepaintHarness::new(source.clone(), 1.0);
+        harness.selection_frame(rect(100, 80, 600, 400), "dragging");
+        let mut editor = test_editor();
+        editor.selection = rect(100, 80, 600, 400).expect("selection");
+        editor.frame = source
+            .crop(PhysicalRect::new(PhysicalPoint::new(100, 80), 500, 320).expect("crop"))
+            .expect("crop");
+        harness.frame(&editor, None, None, "editor opens");
+        harness.frame(&editor, Some(ToolbarButton::ALL[2]), None, "hover");
+    }
+
     #[test]
     fn incremental_editor_repaint_matches_a_full_repaint_at_1x() {
         run_scripted_session(1.0);
@@ -6059,9 +6114,100 @@ mod tests {
         run_scripted_session(2.0);
     }
 
+    /// The selection-phase rows of [editor_frame_cost].
+    fn selection_frame_cost(label: &str, width: u32, height: u32, scale: f64) {
+        type Pick = fn(i32, i32, usize) -> PixelRect;
+        let scenarios: [(&str, Pick); 3] = [
+            (
+                "selection: drag out a region, 4 px a frame",
+                |w, h, frame| {
+                    let f = i32::try_from(frame).unwrap_or_default();
+                    PixelRect {
+                        x: w / 5,
+                        y: h / 5,
+                        width: u32::try_from(w * 2 / 5 + f * 4).unwrap_or_default(),
+                        height: u32::try_from(h * 2 / 5 + f * 3).unwrap_or_default(),
+                    }
+                },
+            ),
+            (
+                "selection: highlight jumps between two windows",
+                |w, h, frame| {
+                    let (x, y) = if frame % 2 == 0 {
+                        (w / 10, h / 10)
+                    } else {
+                        (w * 3 / 10, h * 3 / 10)
+                    };
+                    PixelRect {
+                        x,
+                        y,
+                        width: u32::try_from(w / 2).unwrap_or_default(),
+                        height: u32::try_from(h / 2).unwrap_or_default(),
+                    }
+                },
+            ),
+            ("selection: move a region, 4 px a frame", |w, h, frame| {
+                let f = i32::try_from(frame).unwrap_or_default();
+                PixelRect {
+                    x: w / 5 + f * 4,
+                    y: h / 5 + f * 2,
+                    width: u32::try_from(w * 3 / 5).unwrap_or_default(),
+                    height: u32::try_from(h * 3 / 5).unwrap_or_default(),
+                }
+            }),
+        ];
+        let source = noisy_frame(width, height);
+        let (w, h) = (
+            i32::try_from(width).expect("fits"),
+            i32::try_from(height).expect("fits"),
+        );
+        for (name, pick) in scenarios {
+            let mut full_buffer = vec![0_u32; (width * height) as usize];
+            let mut buffer = vec![0_u32; (width * height) as usize];
+            let mut ops = None;
+            let (mut full_ms, mut incremental_ms) = (Vec::new(), Vec::new());
+            for frame in 0..=60 {
+                let view = SelectionView {
+                    source: &source,
+                    selection: Some(pick(w, h, frame)),
+                    scale,
+                };
+                let started = std::time::Instant::now();
+                paint_selection(&mut full_buffer, width, height, &view);
+                let full = started.elapsed().as_secs_f64() * 1000.0;
+                let started = std::time::Instant::now();
+                let (new_ops, _) = render_selection_frame(
+                    &mut buffer,
+                    width,
+                    height,
+                    &view,
+                    ops.as_deref(),
+                    Vec::new(),
+                );
+                let incremental = started.elapsed().as_secs_f64() * 1000.0;
+                ops = Some(new_ops);
+                if frame > 0 {
+                    full_ms.push(full);
+                    incremental_ms.push(incremental);
+                }
+            }
+            assert!(buffer == full_buffer, "{name}: incremental output differs");
+            full_ms.sort_by(f64::total_cmp);
+            incremental_ms.sort_by(f64::total_cmp);
+            let (full, incremental) = (
+                full_ms[full_ms.len() / 2],
+                incremental_ms[incremental_ms.len() / 2],
+            );
+            println!(
+                "| {label} | {name} | {full:.2} | {incremental:.3} | {:.0}x |",
+                full / incremental.max(1e-6)
+            );
+        }
+    }
+
     /// Per-frame editor paint cost, full repaint (the previous behavior) against the
     /// incremental repaint, for common interactions. Run with
-    /// \x60cargo test --release editor_frame_cost -- --ignored --nocapture\x60.
+    /// `cargo test --release editor_frame_cost -- --ignored --nocapture`.
     #[test]
     #[ignore = "timing benchmark, run explicitly with --release"]
     fn editor_frame_cost() {
@@ -6249,6 +6395,7 @@ mod tests {
                     full / incremental.max(1e-6)
                 );
             }
+            selection_frame_cost(label, width, height, scale);
         }
     }
 }
