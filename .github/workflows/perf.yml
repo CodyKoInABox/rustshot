@@ -53,3 +53,37 @@ jobs:
           ($summary + $results) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           # Also print to the log, which is easier to fetch than the job summary.
           $summary + $results
+      - name: Measure idle resource use
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          # Starts the tray app, lets it settle, then samples it while it sits idle.
+          # CI runners have no interactive desktop, so this is a smoke measurement.
+          $env:APPDATA = Join-Path $env:RUNNER_TEMP 'idle-appdata'
+          New-Item -ItemType Directory -Force $env:APPDATA | Out-Null
+          $process = Start-Process -FilePath ./target/release/rustshot.exe -PassThru
+          try {
+            Start-Sleep -Seconds 8
+            $process.Refresh()
+            if ($process.HasExited) { throw "rustshot.exe exited early with code $($process.ExitCode)" }
+            $cpuBefore = $process.TotalProcessorTime.TotalMilliseconds
+            Start-Sleep -Seconds 20
+            $process.Refresh()
+            $cpuAfter = $process.TotalProcessorTime.TotalMilliseconds
+            $lines = @(
+              '',
+              '### Idle resource use (20 s sample after 8 s settle)',
+              '',
+              '| Metric | Value |',
+              '|---|---:|',
+              ('| Private memory | {0:N2} MiB |' -f ($process.PrivateMemorySize64 / 1MB)),
+              ('| Working set | {0:N2} MiB |' -f ($process.WorkingSet64 / 1MB)),
+              ('| Threads | {0} |' -f $process.Threads.Count),
+              ('| Handles | {0} |' -f $process.HandleCount),
+              ('| CPU time used while idle | {0:N0} ms over 20 s |' -f ($cpuAfter - $cpuBefore))
+            )
+            $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+            $lines
+          } finally {
+            if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force }
+          }
