@@ -135,23 +135,26 @@ mutate the preview object in place, so idle movement and dragging do not clone t
 
 System glyph rasterization is cached in a bounded 2,048-entry cache. Capture, encoding, and printer
 work stay off the event loop, while the overlay uses a software buffer sized to the active monitor.
-Softbuffer keeps that buffer between presents, so while a selection is dragged the overlay restores
-only the previous selection and label area to the dimmed source and presents just the changed
-rectangle.
+Softbuffer keeps that buffer between presents, so while a selection is dragged the overlay repaints
+and presents only the pixels that changed.
 
-Editor frames are drawn by one routine (`paint_editor`) through a handful of primitives, and each
-frame runs it twice (`src/overlay/paint.rs`). First it records a display list: one entry per
-drawing call, holding a hash of the call's arguments and the pixels it can touch, with nothing
+Selection and editor frames are drawn by one routine each (`paint_selection` and `paint_editor`)
+through a handful of primitives, and each frame runs it twice (`src/overlay/paint.rs`). First it
+records a display list: one entry per drawing call, holding a hash of the call's arguments and the pixels it can touch, with nothing
 painted. Diffing that list against the previous frame's gives the pixels that can differ (a pixel
 touched only by calls that match, in order, comes out the same), kept as a few damage rectangles.
 Then the routine runs again clipped to each rectangle, where every primitive writes exactly what
 an unclipped call would, and only those rectangles are presented. Calls that read their
 neighbours (pixelation) are repainted whole, the committed frame's blit carries a revision that
-changes whenever its pixels may, and the undimmed region during a region resize is recorded as
-fixed 64 px tiles so moving an edge only damages the tiles along it. A test compares every frame
-of a scripted session with a full repaint at 1x, 1.5x and 2x.
+changes whenever its pixels may. A call that paints exactly its bounds with content that depends
+only on those bounds (the undimmed region) is recorded as a "slot": replacing it with the same
+call at other bounds damages only the strips between the two rectangles, so dragging an edge
+repaints the edge and not the region. The dimmed background is one constant call that skips the
+area the undimmed region will cover anyway. Tests compare every frame of scripted selection and
+editor sessions with a full repaint at 1x, 1.5x and 2x.
 
 The pixel kernels live in the platform-independent `raster` module; `examples/perf_bench.rs`
 measures them headlessly. The editor's per-frame cost (full against incremental repaint) is
 measured by an ignored test in the binary, since the overlay is Windows-only code:
-`cargo test --release editor_frame_cost -- --ignored --nocapture`.
+`cargo test --release editor_frame_cost -- --ignored --nocapture`. It covers the selection phase
+too, and the informational perf workflow runs it on a Windows runner.

@@ -6,6 +6,16 @@ internal Rust library crate.
 
 ## [Unreleased]
 
+### Performance
+
+- **Selecting a region repaints less.** The selection phase now uses the same damage tracking as
+  the editor instead of its own special case, and dragging an edge repaints only the strips between
+  the old and the new edge. Headless median per frame (Wine, release build; a Windows runner will
+  differ), 1080p / 4K: drag out a region 0.77 / 2.40 ms to 0.05 / 0.12 ms, move it 1.19 / 4.24 ms to
+  0.07 / 0.20 ms, the highlight jumping between windows 0.87 / 3.05 ms to 0.67 / 2.73 ms, resizing the
+  editor's region 1.03 / 2.32 ms to 0.37 / 1.05 ms.
+- The informational Windows perf workflow now also reports the overlay's per-frame cost.
+
 ### Added
 
 - With the **Select tool and nothing selected, the arrow keys move the capture region** by 1 px
