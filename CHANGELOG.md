@@ -8,6 +8,9 @@ internal Rust library crate.
 
 ### Added
 
+- With the **Select tool and nothing selected, the arrow keys move the capture region** by 1 px
+  (10 px with Shift), as they already did with Crop. The move can be undone.
+
 - **Dark mode** for Settings and the tray menu. They follow the Windows app theme
   (Settings > Personalization > Colors) and switch live when it changes. A new **Color theme**
   setting (`theme` = `"system"`, `"light"` or `"dark"` in `config.toml`, omitted while it is the default
