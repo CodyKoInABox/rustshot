@@ -220,7 +220,10 @@
                 Settings is grouped into General, Keyboard shortcuts, Capture, and Saving and image
                 quality. It scales correctly on high-DPI displays and works from the keyboard. The
                 tray menu has quick toggles for auto-copy and auto-save, and you choose what a
-                left-click on the tray icon does.
+                left-click on the tray icon does. Shortcuts are shown in the familiar form
+                (Ctrl+Shift+F10), problems appear right under the shortcut fields, and each field
+                has a Reset button. Settings scrolls when it doesn't fit the screen, and a one-time
+                notification on first run tells you which shortcuts to use.
               </p>
             </li>
             <li class="news-card" data-reveal data-delay="1">
@@ -240,8 +243,8 @@
               <span class="news-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 7h11v13H4zM8 3h11v13"/></svg></span>
               <h3>Optional copy as file</h3>
               <p>
-                Set <code>clipboard_include_file = true</code> in <code>config.toml</code> to also
-                paste the screenshot as a PNG file, for File Explorer or attachment fields. It is
+                Tick <strong>Also copy as a file</strong> in Settings to also paste the
+                screenshot as a PNG file, for File Explorer or attachment fields. It is
                 off by default because some apps, such as Outlook, attach a file instead of
                 inserting the image.
               </p>
@@ -462,7 +465,7 @@
             <article class="bento-card bento-automation" data-reveal>
               <span class="feature-label">Your defaults, remembered</span>
               <h3>Set the flow once.</h3>
-              <p>Configure global shortcuts, capture scope, cursor visibility, format, quality, automatic copy, automatic save, and launch at Windows startup. The tray menu has quick toggles, and you pick what a left-click does.</p>
+              <p>Configure global shortcuts, capture scope, cursor visibility, format, quality, automatic copy, automatic save, and launch at Windows startup. Settings is a native dialog that scales with your display, scrolls when it does not fit, and works from the keyboard. Shortcuts read like Ctrl+Shift+F10, and conflicts are explained right under the fields. The tray menu has quick toggles, and you pick what a left-click does.</p>
               <div class="settings-demo" aria-hidden="true">
                 <span><i class="toggle on"></i> Copy after capture</span>
                 <span><i class="toggle on"></i> Save automatically</span>
@@ -611,7 +614,7 @@
             </details>
             <details>
               <summary>Can I paste a screenshot as a file?<span aria-hidden="true"></span></summary>
-              <p>From the next release, yes, as an option. Set <code>clipboard_include_file = true</code> in <code>config.toml</code> to also offer a PNG file, which lets you paste into File Explorer or an attachment field. It stays off by default because some apps attach the file instead of inserting the image.</p>
+              <p>From the next release, yes, as an option. Tick <strong>Also copy as a file</strong> in Settings to also offer a PNG file, which lets you paste into File Explorer or an attachment field. It stays off by default because some apps attach the file instead of inserting the image.</p>
             </details>
             <details>
               <summary>Can RustShot start with Windows?<span aria-hidden="true"></span></summary>

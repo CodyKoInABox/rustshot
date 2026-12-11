@@ -15,7 +15,7 @@ internal Rust library crate.
   with `--autostart`. If the executable is moved, the stored path is updated the next time
   RustShot starts. Disabling RustShot in Task Manager's Startup apps or in Windows Settings is
   respected and shown as off.
-- Optional **copy as file**: set `clipboard_include_file = true` in `config.toml` to also offer
+- Optional **copy as file**: tick **Also copy as a file** in Settings (or set `clipboard_include_file = true` in `config.toml`) to also offer
   copied screenshots as a PNG file, so pasting into File Explorer or a mail attachment field
   works. It is off by default because some apps (for example Outlook) attach a file instead of
   inserting the image when a file is offered. The file is written only when an app asks for it,
@@ -25,6 +25,13 @@ internal Rust library crate.
   tooltip lists your current shortcuts.
 - Quick **Auto-copy selected region** and **Auto-save selected region** toggles in the tray menu,
   and the capture items show their shortcuts.
+- A one-time tray notification on first run says RustShot is running and which shortcuts to use.
+  It is remembered in `config.toml` (`first_run_tip_shown`) and never repeats. Note that a build
+  older than this change refuses a config file that contains that key.
+- Small **Reset** buttons next to each shortcut field restore the default shortcut.
+- Tiny monochrome icons on the main tray menu items.
+- Settings now scrolls when it does not fit the screen, for example with large text scaling or on
+  a small display, and scrolls to keep the focused control visible.
 
 ### Changed
 
@@ -34,6 +41,15 @@ internal Rust library crate.
   quality. It now follows the Windows message font, scales correctly on high-DPI and
   mixed-DPI displays (including when it is dragged to another monitor), and has a proper tab
   order, Alt mnemonics, Enter to save, and Esc to cancel.
+- Shortcuts are shown in the familiar form (Ctrl+Shift+F10, in Ctrl, Alt, Shift, Win order) in
+  Settings, the tray menu, and the tray tooltip. The `config.toml` format is unchanged.
+- Shortcut problems appear as a red line under the shortcut fields instead of a popup: both
+  shortcuts the same, or a shortcut that another app already owns. If another app owns a shortcut
+  when RustShot starts, a tray notification says so instead of a dialog.
+- The global shortcuts are released while Settings is open, so the current combinations can be
+  typed into the shortcut fields again.
+- The JPEG quality and PNG compression rows, and the hint under them, follow the selected format.
+- The right-hand column of the Capture options is aligned.
 - Settings and Quit are greyed out in the tray menu while a capture is in progress, instead of
   showing an error message.
 - The product name is spelled **RustShot** in all dialogs, menus, and messages.

@@ -74,6 +74,14 @@ pub struct Config {
     /// has the default value so older releases can still read the file.
     #[serde(skip_serializing_if = "TrayLeftClick::is_default")]
     pub tray_left_click: TrayLeftClick,
+    /// Set once the first-run tray notification has been shown. Omitted from
+    /// the file until then.
+    #[serde(skip_serializing_if = "is_false")]
+    pub first_run_tip_shown: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Config {
@@ -240,6 +248,7 @@ impl Default for Config {
             editor_color: RgbColor::default(),
             editor_stroke_width: 1,
             tray_left_click: TrayLeftClick::default(),
+            first_run_tip_shown: false,
         }
     }
 }
@@ -290,6 +299,7 @@ impl Shortcut {
         let key = key
             .strip_prefix("Key")
             .or_else(|| key.strip_prefix("Digit"))
+            .or_else(|| key.strip_prefix("Arrow"))
             .unwrap_or(key);
         let mut label = String::new();
         for (held, name) in [
@@ -305,6 +315,57 @@ impl Shortcut {
         }
         label.push_str(key);
         label
+    }
+
+    /// Parses the friendly form produced by [display_label](Self::display_label),
+    /// such as "Ctrl+Shift+F10", and the stored form such as
+    /// "control+shift+F10". Case does not matter.
+    pub fn from_label(label: &str) -> Result<Self, ShortcutError> {
+        let mut canonical = String::new();
+        let mut key = None;
+        for part in label.split('+').map(str::trim) {
+            let modifier = match part.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => Some("control"),
+                "alt" | "option" => Some("alt"),
+                "shift" => Some("shift"),
+                "win" | "windows" | "super" | "meta" | "cmd" | "command" => Some("super"),
+                _ => None,
+            };
+            match modifier {
+                Some(name) => {
+                    canonical.push_str(name);
+                    canonical.push('+');
+                }
+                None if key.is_none() => key = Some(part),
+                None => {
+                    return Err(ShortcutError::Invalid {
+                        shortcut: label.to_owned(),
+                        reason: "a shortcut has exactly one non-modifier key".to_owned(),
+                    });
+                }
+            }
+        }
+        let key = key.unwrap_or_default();
+        let mut candidates = Vec::new();
+        if key.chars().count() == 1 {
+            if key.chars().all(|c| c.is_ascii_alphabetic()) {
+                candidates.push(format!("Key{}", key.to_ascii_uppercase()));
+            } else if key.chars().all(|c| c.is_ascii_digit()) {
+                candidates.push(format!("Digit{key}"));
+            }
+        }
+        candidates.push(key.to_owned());
+        let mut last_error = None;
+        for candidate in candidates {
+            match Self::new(format!("{canonical}{candidate}")) {
+                Ok(shortcut) => return Ok(shortcut),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| ShortcutError::Invalid {
+            shortcut: label.to_owned(),
+            reason: "empty shortcut".to_owned(),
+        }))
     }
 
     /// Converts the setting to the registration type used by `global-hotkey`.
@@ -812,6 +873,7 @@ mod tests {
             editor_color: RgbColor::new(12, 34, 56),
             editor_stroke_width: 3,
             tray_left_click: TrayLeftClick::Menu,
+            first_run_tip_shown: true,
         };
 
         let serialized = toml::to_string_pretty(&config).expect("config should serialize");
@@ -843,6 +905,56 @@ mod tests {
         assert_eq!(label("alt+shift+control+KeyR"), "Ctrl+Alt+Shift+R");
         assert_eq!(label("super+Digit1"), "Win+1");
         assert_eq!(label("F8"), "F8");
+        assert_eq!(label("control+ArrowUp"), "Ctrl+Up");
+    }
+
+    #[test]
+    fn friendly_labels_round_trip_to_the_stored_form() {
+        for stored in [
+            "control+shift+F10",
+            "alt+shift+control+KeyR",
+            "super+Digit1",
+            "F8",
+            "control+shift+Backspace",
+            "control+ArrowUp",
+            "alt+Numpad5",
+            "control+PrintScreen",
+            "control+Space",
+            "control+shift+Comma",
+        ] {
+            let shortcut = Shortcut::new(stored).expect("valid shortcut");
+            let parsed = Shortcut::from_label(&shortcut.display_label())
+                .unwrap_or_else(|error| panic!("{stored}: {error}"));
+            assert_eq!(parsed, shortcut, "{stored} -> {}", shortcut.display_label());
+        }
+    }
+
+    #[test]
+    fn from_label_accepts_hand_typed_variants_and_rejects_nonsense() {
+        let parsed = Shortcut::from_label(" ctrl + SHIFT + f10 ").expect("valid");
+        assert_eq!(
+            parsed,
+            Shortcut::new(super::DEFAULT_REGION_SHORTCUT).expect("valid")
+        );
+        assert_eq!(
+            Shortcut::from_label("Win+1").expect("valid").as_str(),
+            "super+Digit1"
+        );
+        assert!(Shortcut::from_label("").is_err());
+        assert!(Shortcut::from_label("Ctrl+Shift").is_err());
+        assert!(Shortcut::from_label("Ctrl+A+B").is_err());
+        assert!(Shortcut::from_label("Ctrl+NotAKey").is_err());
+    }
+
+    #[test]
+    fn first_run_flag_is_omitted_until_set() {
+        let mut config = Config::default();
+        let serialized = toml::to_string_pretty(&config).expect("serializes");
+        assert!(!serialized.contains("first_run_tip_shown"), "{serialized}");
+        config.first_run_tip_shown = true;
+        let serialized = toml::to_string_pretty(&config).expect("serializes");
+        let decoded: Config = toml::from_str(&serialized).expect("deserializes");
+        assert!(decoded.first_run_tip_shown);
     }
 
     #[test]

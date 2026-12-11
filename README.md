@@ -37,9 +37,10 @@ These changes are on `main` and ship with the next release:
 
 - Copy puts a PNG and a classic bitmap on the clipboard, which fixes screenshots that pasted
   transparent, flipped, or shifted ([#5](https://github.com/CodyKoInABox/rustshot/issues/5)).
-  Optionally, it can also offer the screenshot as a file.
+  Optionally, it can also offer the screenshot as a file (a checkbox in Settings).
 - Optional launch at Windows startup.
-- Redesigned Settings dialog and tray menu, with quick toggles and a configurable left-click action.
+- Redesigned Settings dialog and tray menu, with quick toggles, a configurable left-click action,
+  friendly shortcut labels, and a first-run tip.
 - Faster PNG saving, faster release builds overall, and less repainting while dragging a selection.
 
 See the [changelog](CHANGELOG.md) for details.
@@ -66,7 +67,8 @@ RustShot starts in the system tray. The default shortcuts are:
 | `Ctrl+Shift+F10` | Select and edit a region |
 | `Ctrl+Shift+F11` | Capture and save the current monitor |
 
-The tray tooltip shows your current shortcuts. Left-clicking the tray icon starts a region capture
+The first time RustShot starts it shows a one-time tray notification with your shortcuts. The tray
+tooltip shows your current shortcuts. Left-clicking the tray icon starts a region capture
 by default; **Settings** can change that to a full-screen capture or to opening the tray menu.
 The tray menu provides capture commands (with their shortcuts), the screenshots folder, settings,
 quick toggles for automatic copy, automatic save, and launch at Windows startup, diagnostics, and
@@ -114,9 +116,9 @@ Supported settings include:
 - optional cursor inclusion;
 - PNG compression and JPEG quality;
 - automatic region copy and save;
-- optionally copying screenshots as a file too (`clipboard_include_file` in `config.toml`, off by
-  default);
-- launch at Windows startup (off by default, added since v1.0.0);
+- optionally copying screenshots as a file too (a checkbox in Settings, `clipboard_include_file` in
+  `config.toml`, off by default);
+- launch at Windows startup (off by default);
 - what a left-click on the tray icon does (region capture by default);
 - autosave destination; and
 - last-used editor tool, color, and stroke width.
