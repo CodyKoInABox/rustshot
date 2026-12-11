@@ -677,6 +677,9 @@ enum Edit {
         before: StrokeStyle,
         after: StrokeStyle,
     },
+    /// A change the caller owns (the editor's capture region). Undoing or redoing
+    /// it leaves the annotations alone; it only keeps its place in the history.
+    Marker(usize),
 }
 
 impl AnnotationDocument {
@@ -803,6 +806,30 @@ impl AnnotationDocument {
         true
     }
 
+    /// Records a caller-owned change in the history, clearing the redo stack.
+    pub fn push_marker(&mut self, id: usize) {
+        self.undo.push(Edit::Marker(id));
+        self.redo.clear();
+    }
+
+    /// The id of the marker that undo would revert next, if the next edit is one.
+    #[must_use]
+    pub fn peek_undo_marker(&self) -> Option<usize> {
+        match self.undo.last() {
+            Some(Edit::Marker(id)) => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// The id of the marker that redo would reapply next, if the next edit is one.
+    #[must_use]
+    pub fn peek_redo_marker(&self) -> Option<usize> {
+        match self.redo.last() {
+            Some(Edit::Marker(id)) => Some(*id),
+            _ => None,
+        }
+    }
+
     pub fn undo(&mut self) -> bool {
         let Some(mut edit) = self.undo.pop() else {
             return false;
@@ -862,6 +889,7 @@ impl Edit {
             Self::Translate { index, dx, dy } => annotations[*index].translate(-*dx, -*dy),
             Self::Resize { index, from, to } => annotations[*index].resize(*to, *from),
             Self::Style { index, before, .. } => annotations[*index].set_style(*before),
+            Self::Marker(_) => {}
         }
     }
 
@@ -875,6 +903,7 @@ impl Edit {
             Self::Translate { index, dx, dy } => annotations[*index].translate(*dx, *dy),
             Self::Resize { index, from, to } => annotations[*index].resize(*from, *to),
             Self::Style { index, after, .. } => annotations[*index].set_style(*after),
+            Self::Marker(_) => {}
         }
     }
 
@@ -894,7 +923,7 @@ impl Edit {
                 from.translate(dx, dy);
                 to.translate(dx, dy);
             }
-            Self::Translate { .. } | Self::Style { .. } => {}
+            Self::Translate { .. } | Self::Style { .. } | Self::Marker(_) => {}
         }
     }
 }
