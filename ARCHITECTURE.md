@@ -71,7 +71,8 @@ captured pixels and clipboard contents are never logged.
   enlarging or while the wheel is turning, halftone once it rests (a one-shot 150 ms timer that is
   killed again; nothing else ever runs while a pin is idle). The window is in physical pixels, so
   it appears at the capture's size and place under PerMonitorV2, and 100% is one image pixel per
-  screen pixel. Hit testing answers `HTCAPTION`, so Windows runs the drag, and a double click
+  screen pixel (`WM_DPICHANGED` is ignored, so a pin dragged to a monitor with another scale
+  keeps its pixel size). Hit testing answers `HTCAPTION`, so Windows runs the drag, and a double click
   on it closes the pin. Copy and Save As rebuild the original frame from the DIB and go to the app
   over the event-loop proxy, which owns the clipboard options and the save dialog. The context menu
   is a plain popup menu, so it follows the process-wide dark menu mode the tray menu already sets.
