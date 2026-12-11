@@ -95,9 +95,10 @@ After selecting a region, annotations remain editable until export.
 | `G` | Crop the captured region |
 | `I`, `K` | Eyedropper, custom color picker |
 | `U` / `Ctrl+Z` | Undo |
-| `Y` / `Ctrl+Y` | Redo |
+| `Y` / `Ctrl+Y` / `Ctrl+Shift+Z` | Redo |
 | `X` | Clear annotations |
-| `S`, `C`, `O` | Save As, copy, print |
+| `S`, `C`, `O` (or `Ctrl+S`, `Ctrl+C`, `Ctrl+P`) | Save As, copy, print |
+| Arrow keys | Nudge the selected object by 1 px (10 px with `Shift`); with the crop tool, move the captured region |
 | `Enter` | Copy |
 | `Escape` | Cancel the active edit or capture |
 
