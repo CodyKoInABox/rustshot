@@ -62,10 +62,13 @@ windows = { version = "0.62", features = [
 [build-dependencies]
 winresource = "0.1"
 
+# Measured with examples/perf_bench: fat LTO with opt-level 3 is ~3% larger than "z" with thin
+# LTO but flattens annotations ~3x and encodes JPEG ~2x faster. Per-package opt-level overrides
+# have no effect under fat LTO, so this is a whole-binary choice.
 [profile.release]
 codegen-units = 1
-lto = "thin"
-opt-level = "z"
+lto = "fat"
+opt-level = 3
 panic = "abort"
 strip = "symbols"
 
@@ -74,19 +77,3 @@ unsafe_code = "warn"
 
 [lints.clippy]
 all = "warn"
-
-# Hot PNG/deflate code is worth full optimization; the rest stays size-optimized.
-[profile.release.package.png]
-opt-level = 3
-
-[profile.release.package.fdeflate]
-opt-level = 3
-
-[profile.release.package.crc32fast]
-opt-level = 3
-
-[profile.release.package.simd-adler32]
-opt-level = 3
-
-[profile.release.package.miniz_oxide]
-opt-level = 3
