@@ -20,7 +20,6 @@ internal Rust library crate.
 
 - With the **Select tool and nothing selected, the arrow keys move the capture region** by 1 px
   (10 px with Shift), as they already did with Crop. The move can be undone.
-
 - **Dark mode** for Settings and the tray menu. They follow the Windows app theme
   (Settings > Personalization > Colors) and switch live when it changes. A new **Color theme**
   setting (`theme` = `"system"`, `"light"` or `"dark"` in `config.toml`, omitted while it is the default
@@ -103,7 +102,11 @@ internal Rust library crate.
   1080p and from about 8 ms to 0.1 ms at 4K; resizing the capture region, the heaviest case, went
   from about 12 ms to 2.3 ms at 4K. A test compares every frame of a scripted editing session with a
   full repaint at 100%, 150% and 200% scaling.
-
+- Copying a screenshot is faster. The clipboard PNG is now compressed in parallel bands (zlib level 1,
+  Sub filter, plain RGB instead of RGBA), the bitmap is converted on several threads, and the editor
+  no longer copies the whole image when you press copy, save or print. On a 3840x2160 screenshot under
+  Wine on an 8-thread box that is about 3x less encode work on the critical path (about 53 ms down to
+  16 ms for the editor export, bitmap and PNG together). The clipboard PNG is also smaller on UI content.
 - **Esc steps back one level at a time**: it closes an open popup or discards the text or
   callout being typed, then cancels a drag, then deselects the selected object, and only then
   cancels the capture. Esc never deletes annotations.

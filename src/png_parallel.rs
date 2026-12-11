@@ -31,46 +31,81 @@ const BAND_BYTES: usize = 1 << 20;
 const IDAT_MAX: usize = 256 * 1024;
 const ADLER_BASE: u32 = 65_521;
 
-/// Pixel layout of the 8-bit samples handed to [`encode_png`].
+/// Pixel samples handed to [`encode_png`], and the color type they are stored as.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Channels {
-    Rgb,
-    Rgba,
+pub enum Pixels<'a> {
+    /// Packed 8-bit RGB, stored as RGB.
+    Rgb(&'a [u8]),
+    /// Packed 8-bit RGBA, stored as RGBA.
+    Rgba(&'a [u8]),
+    /// Packed 8-bit RGBA whose alpha is ignored, stored as RGB. The alpha
+    /// drop happens inside the band workers, so there is no separate repack.
+    OpaqueRgba(&'a [u8]),
 }
 
-impl Channels {
-    const fn bytes(self) -> usize {
+impl Pixels<'_> {
+    const fn samples(&self) -> &[u8] {
         match self {
-            Self::Rgb => 3,
-            Self::Rgba => 4,
+            Pixels::Rgb(samples) | Pixels::Rgba(samples) | Pixels::OpaqueRgba(samples) => samples,
         }
     }
 
-    const fn color_type(self) -> u8 {
+    /// Bytes per pixel in the source buffer.
+    const fn source_bytes(&self) -> usize {
         match self {
-            Self::Rgb => 2,
-            Self::Rgba => 6,
+            Pixels::Rgb(_) => 3,
+            Pixels::Rgba(_) | Pixels::OpaqueRgba(_) => 4,
         }
     }
+
+    /// Bytes per pixel in the PNG.
+    const fn stored_bytes(&self) -> usize {
+        match self {
+            Pixels::Rgb(_) | Pixels::OpaqueRgba(_) => 3,
+            Pixels::Rgba(_) => 4,
+        }
+    }
+
+    const fn color_type(&self) -> u8 {
+        match self {
+            Pixels::Rgb(_) | Pixels::OpaqueRgba(_) => 2,
+            Pixels::Rgba(_) => 6,
+        }
+    }
+}
+
+/// How each row picks its PNG filter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Filtering {
+    /// Tries None, Sub, Up, Average and Paeth and keeps the one with the
+    /// smallest sum of absolute residuals (libpng's heuristic). Best size.
+    Adaptive,
+    /// Always Sub. Much cheaper, and a fine pairing with a fast deflate level.
+    Sub,
+}
+
+/// Compression settings for [`encode_png`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Settings {
+    /// zlib level in 1..=9.
+    pub level: u8,
+    /// Worker cap, clamped to the number of bands. The output does not depend on it.
+    pub threads: usize,
+    pub filtering: Filtering,
 }
 
 /// Encodes 8-bit pixels as a PNG tagged sRGB (perceptual).
-///
-/// `level` is a zlib level in 1..=9. `threads` caps the worker count and
-/// is clamped to the number of bands. The output does not depend on it.
 #[must_use]
-pub fn encode_png(
-    width: u32,
-    height: u32,
-    channels: Channels,
-    pixels: &[u8],
-    level: u8,
-    threads: usize,
-) -> Vec<u8> {
-    let bpp = channels.bytes();
-    let stride = width as usize * bpp;
+pub fn encode_png(width: u32, height: u32, pixels: Pixels<'_>, settings: Settings) -> Vec<u8> {
+    let Settings { level, threads, .. } = settings;
+    let source_stride = width as usize * pixels.source_bytes();
+    let stride = width as usize * pixels.stored_bytes();
     let rows = height as usize;
-    assert_eq!(pixels.len(), stride * rows, "pixel buffer size mismatch");
+    assert_eq!(
+        pixels.samples().len(),
+        source_stride * rows,
+        "pixel buffer size mismatch"
+    );
 
     let band_rows = (BAND_BYTES / stride.max(1)).clamp(1, rows.max(1));
     let band_count = rows.div_ceil(band_rows).max(1);
@@ -87,10 +122,9 @@ pub fn encode_png(
         let last = (first + band_rows).min(rows);
         let band = compress_band(
             pixels,
-            stride,
-            bpp,
+            width as usize,
             first..last,
-            level,
+            settings,
             index + 1 == band_count,
         );
         results.lock().unwrap_or_else(|e| e.into_inner())[index] = Some(band);
@@ -129,7 +163,7 @@ pub fn encode_png(
     ihdr[..4].copy_from_slice(&width.to_be_bytes());
     ihdr[4..8].copy_from_slice(&height.to_be_bytes());
     ihdr[8] = 8;
-    ihdr[9] = channels.color_type();
+    ihdr[9] = pixels.color_type();
     write_chunk(&mut out, *b"IHDR", &ihdr);
     write_chunk(&mut out, *b"sRGB", &[0]);
     for chunk in zlib.chunks(IDAT_MAX) {
@@ -146,24 +180,30 @@ struct Band {
 }
 
 fn compress_band(
-    pixels: &[u8],
-    stride: usize,
-    bpp: usize,
+    pixels: Pixels<'_>,
+    width: usize,
     rows: std::ops::Range<usize>,
-    level: u8,
+    settings: Settings,
     is_last: bool,
 ) -> Band {
+    let Settings {
+        level, filtering, ..
+    } = settings;
+    let bpp = pixels.stored_bytes();
+    let stride = width * bpp;
     let mut filtered = Vec::with_capacity(rows.len() * (stride + 1));
-    let zero_row = vec![0_u8; stride];
     let mut scratch = FilterScratch::new(stride);
+    let mut previous = vec![0_u8; stride];
+    let mut current = vec![0_u8; stride];
+    // The row above the band was not filtered here, but it is the filter's reference.
+    let first = rows.start;
+    if first > 0 {
+        load_row(pixels, width, first - 1, &mut previous);
+    }
     for row in rows.clone() {
-        let current = &pixels[row * stride..(row + 1) * stride];
-        let previous = if row == 0 {
-            &zero_row[..]
-        } else {
-            &pixels[(row - 1) * stride..row * stride]
-        };
-        scratch.filter_row(bpp, previous, current, &mut filtered);
+        load_row(pixels, width, row, &mut current);
+        scratch.filter_row(filtering, bpp, &previous, &current, &mut filtered);
+        std::mem::swap(&mut previous, &mut current);
     }
 
     let mut compressor = Compress::new(Compression::new(u32::from(level)), false);
@@ -204,6 +244,29 @@ fn compress_band(
         deflate,
         adler,
         raw_len: filtered.len(),
+    }
+}
+
+/// Copies row `row` into `out` in the stored layout (dropping alpha when asked).
+fn load_row(pixels: Pixels<'_>, width: usize, row: usize, out: &mut [u8]) {
+    match pixels {
+        Pixels::Rgb(samples) => {
+            out.copy_from_slice(&samples[row * width * 3..(row + 1) * width * 3]);
+        }
+        Pixels::Rgba(samples) => {
+            out.copy_from_slice(&samples[row * width * 4..(row + 1) * width * 4]);
+        }
+        Pixels::OpaqueRgba(samples) => {
+            let source = &samples[row * width * 4..(row + 1) * width * 4];
+            for (rgba, rgb) in source
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<3>().0)
+            {
+                *rgb = [rgba[0], rgba[1], rgba[2]];
+            }
+        }
     }
 }
 
@@ -269,12 +332,24 @@ impl FilterScratch {
 
     /// Appends the filter type byte and the filtered row that minimizes the
     /// sum of absolute (signed) residuals, libpng's heuristic.
-    fn filter_row(&mut self, bpp: usize, previous: &[u8], current: &[u8], out: &mut Vec<u8>) {
+    fn filter_row(
+        &mut self,
+        filtering: Filtering,
+        bpp: usize,
+        previous: &[u8],
+        current: &[u8],
+        out: &mut Vec<u8>,
+    ) {
         let [sub, up, average, paeth] = &mut self.candidates;
         // One simple loop per filter so each vectorizes on its own.
         sub[..bpp].copy_from_slice(&current[..bpp]);
         for ((out, &value), &left) in sub[bpp..].iter_mut().zip(&current[bpp..]).zip(current) {
             *out = value.wrapping_sub(left);
+        }
+        if filtering == Filtering::Sub {
+            out.push(1);
+            out.extend_from_slice(sub);
+            return;
         }
         for ((out, &value), &above) in up.iter_mut().zip(current).zip(previous) {
             *out = value.wrapping_sub(above);
@@ -355,6 +430,14 @@ mod tests {
             .collect()
     }
 
+    fn settings(level: u8, threads: usize) -> Settings {
+        Settings {
+            level,
+            threads,
+            filtering: Filtering::Adaptive,
+        }
+    }
+
     fn decode(png: &[u8]) -> (u32, u32, Vec<u8>) {
         let image = image::load_from_memory(png).unwrap();
         (image.width(), image.height(), image.to_rgba8().into_raw())
@@ -405,7 +488,7 @@ mod tests {
             .collect();
         let mut previous: Option<Vec<u8>> = None;
         for threads in [1, 2, 3, 8] {
-            let png = encode_png(width, height, Channels::Rgb, &pixels, 6, threads);
+            let png = encode_png(width, height, Pixels::Rgb(&pixels), settings(6, threads));
             assert_eq!(decode(&png), (width, height, expected.clone()));
             if let Some(previous) = &previous {
                 assert_eq!(previous, &png, "output must not depend on thread count");
@@ -419,7 +502,7 @@ mod tests {
         for (width, height) in [(1_u32, 1_u32), (2, 1), (1, 5), (37, 11), (300, 3)] {
             let pixels = noise(width as usize * height as usize * 4);
             for level in [1, 6, 9] {
-                let png = encode_png(width, height, Channels::Rgba, &pixels, level, 4);
+                let png = encode_png(width, height, Pixels::Rgba(&pixels), settings(level, 4));
                 assert_eq!(
                     decode(&png),
                     (width, height, pixels.clone()),
@@ -433,7 +516,7 @@ mod tests {
     fn png_crate_reads_every_band_boundary_with_strict_checks() {
         let (width, height) = (1500_u32, 900_u32);
         let pixels = noise(width as usize * height as usize * 4);
-        let png = encode_png(width, height, Channels::Rgba, &pixels, 6, 4);
+        let png = encode_png(width, height, Pixels::Rgba(&pixels), settings(6, 4));
         let mut reader = png::Decoder::new(std::io::Cursor::new(&png))
             .read_info()
             .unwrap();
@@ -441,5 +524,32 @@ mod tests {
         let info = reader.next_frame(&mut buffer).unwrap();
         assert_eq!(&buffer[..info.buffer_size()], &pixels[..]);
         reader.finish().unwrap();
+    }
+
+    #[test]
+    fn opaque_rgba_is_stored_as_rgb_whatever_the_alpha() {
+        let (width, height) = (1200_u32, 500_u32);
+        let rgba = noise(width as usize * height as usize * 4);
+        let rgb: Vec<u8> = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2]])
+            .collect();
+        for filtering in [Filtering::Adaptive, Filtering::Sub] {
+            let settings = Settings {
+                level: 1,
+                threads: 3,
+                filtering,
+            };
+            let from_rgba = encode_png(width, height, Pixels::OpaqueRgba(&rgba), settings);
+            let from_rgb = encode_png(width, height, Pixels::Rgb(&rgb), settings);
+            assert_eq!(from_rgba, from_rgb, "{filtering:?}");
+            let expected: Vec<u8> = rgb
+                .chunks(3)
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect();
+            assert_eq!(decode(&from_rgba), (width, height, expected));
+        }
     }
 }
