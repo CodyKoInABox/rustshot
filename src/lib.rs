@@ -5,6 +5,7 @@ pub mod config;
 pub mod dib;
 pub mod encode;
 pub mod frame;
+pub mod layout;
 
 #[cfg(target_os = "windows")]
 pub mod platform;

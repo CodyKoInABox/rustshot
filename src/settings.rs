@@ -19,36 +19,39 @@ use anyhow::{bail, Context as _, Result};
 use rfd::FileDialog;
 use rustshot::config::{
     Config, ConfigValidationError, MonitorScope, PngCompression, ScreenshotFormat, Shortcut,
-    ShortcutBinding, CURRENT_CONFIG_VERSION,
+    ShortcutBinding, TrayLeftClick, CURRENT_CONFIG_VERSION,
 };
+use rustshot::layout::{Cell, EditStyle, Group, Kind, Row, Section, Spec, Width};
 use rustshot::platform::windows::autostart;
 use windows::{
     core::{Error as WindowsError, PCWSTR},
     Win32::{
-        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
+        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Controls::{CheckDlgButton, IsDlgButtonChecked, BST_CHECKED, BST_UNCHECKED, EM_SETSEL},
             Input::KeyboardAndMouse::{EnableWindow, GetFocus, GetKeyState, SetFocus},
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
-                DialogBoxParamW, EndDialog, GetDlgItem, GetWindowLongPtrW, GetWindowTextLengthW,
-                GetWindowTextW, MessageBoxW, PostMessageW, SendDlgItemMessageW, SendMessageW,
-                SetDlgItemTextW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, CBN_SELCHANGE,
-                CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, DLGC_WANTALLKEYS, GWLP_USERDATA, IDYES,
-                MB_DEFBUTTON2, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO, SW_RESTORE, WM_APP,
-                WM_CHAR, WM_CLOSE, WM_COMMAND, WM_GETDLGCODE, WM_INITDIALOG, WM_KEYDOWN, WM_KEYUP,
-                WM_KILLFOCUS, WM_NCDESTROY, WM_SETFOCUS, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
+                DialogBoxIndirectParamW, EndDialog, GetDlgItem, GetWindowLongPtrW,
+                GetWindowTextLengthW, GetWindowTextW, MessageBoxW, PostMessageW,
+                SendDlgItemMessageW, SendMessageW, SetDlgItemTextW, SetForegroundWindow,
+                SetWindowLongPtrW, ShowWindow, CBN_SELCHANGE, CB_ADDSTRING, CB_GETCURSEL,
+                CB_SETCURSEL, DLGC_WANTALLKEYS, GWLP_USERDATA, IDYES, MB_DEFBUTTON2, MB_ICONERROR,
+                MB_ICONWARNING, MB_OK, MB_YESNO, SW_RESTORE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND,
+                WM_GETDLGCODE, WM_INITDIALOG, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_NCDESTROY,
+                WM_SETFOCUS, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
             },
         },
     },
 };
+mod native;
+
 use winit::raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawWindowHandle,
     Win32WindowHandle, WindowHandle,
 };
 
-const IDD_SETTINGS: usize = 101;
 const IDOK: i32 = 1;
 const IDCANCEL: i32 = 2;
 const IDC_FULLSCREEN_SHORTCUT: i32 = 1001;
@@ -68,9 +71,11 @@ const IDC_PNG_HELP: i32 = 1014;
 const IDC_REGION_AUTO_COPY: i32 = 1015;
 const IDC_REGION_AUTOSAVE: i32 = 1016;
 const IDC_LAUNCH_AT_STARTUP: i32 = 1017;
+const IDC_TRAY_LEFT_CLICK: i32 = 1018;
 
 const WM_SETTINGS_RESULT: u32 = WM_APP + 41;
 const WM_SETTINGS_FOCUS: u32 = WM_APP + 42;
+const WM_DPICHANGED: u32 = 0x02e0;
 const DIALOG_PANIC_RESULT: isize = -2;
 const KEY_WAS_DOWN_MASK: isize = 1 << 30;
 const EXTENDED_KEY_MASK: isize = 1 << 24;
@@ -136,7 +141,7 @@ const VK_OEM_6: u32 = 0xdd;
 const VK_OEM_7: u32 = 0xde;
 const VK_PLAY: u32 = 0xfa;
 
-const INTERACTIVE_CONTROLS: [i32; 14] = [
+const INTERACTIVE_CONTROLS: [i32; 15] = [
     IDC_FULLSCREEN_SHORTCUT,
     IDC_REGION_SHORTCUT,
     IDC_AUTOSAVE_DIRECTORY,
@@ -149,6 +154,7 @@ const INTERACTIVE_CONTROLS: [i32; 14] = [
     IDC_REGION_AUTO_COPY,
     IDC_REGION_AUTOSAVE,
     IDC_LAUNCH_AT_STARTUP,
+    IDC_TRAY_LEFT_CLICK,
     IDC_RESTORE_DEFAULTS,
     IDOK,
 ];
@@ -238,6 +244,7 @@ pub fn run_settings_dialog(
         initial_snapshot: None,
         initial_launch_at_startup: false,
         launch_at_startup_readable: true,
+        frame: native::DialogFrame::new(&settings_spec()),
         submit: Arc::new(submit),
         feedback,
         pending: false,
@@ -246,21 +253,25 @@ pub fn run_settings_dialog(
     };
     // SAFETY: a null module name returns the module containing this executable.
     let module = unsafe { GetModuleHandleW(None) }
-        .context("could not locate Rustshot's settings resources")?;
-    let template = PCWSTR(IDD_SETTINGS as *const u16);
+        .context("could not locate the RustShot module for the settings window")?;
+    let template = native::dialog_template(SETTINGS_TITLE);
     let state_pointer = (&raw mut state).cast::<()>() as isize;
 
-    // SAFETY: resource 101 is an embedded DIALOGEX template. `state` remains at
-    // a stable stack address for the synchronous DialogBoxParamW lifetime.
+    // SAFETY: the template is DWORD-aligned and stays alive for the call, and
+    // `state` remains at a stable stack address for the synchronous
+    // DialogBoxIndirectParamW lifetime.
     let dialog_result = unsafe {
-        DialogBoxParamW(
+        DialogBoxIndirectParamW(
             Some(HINSTANCE(module.0)),
-            template,
+            template
+                .as_ptr()
+                .cast::<windows::Win32::UI::WindowsAndMessaging::DLGTEMPLATE>(),
             None,
             Some(settings_dialog_proc),
             LPARAM(state_pointer),
         )
     };
+    state.frame.release();
     window_handle.detach();
 
     if dialog_result == -1 {
@@ -282,6 +293,8 @@ struct DialogState {
     initial_launch_at_startup: bool,
     /// False when the registry could not be read; the checkbox is disabled then.
     launch_at_startup_readable: bool,
+    /// Native controls, font, and DPI scaling for the layout.
+    frame: native::DialogFrame,
     submit: SubmitCallback,
     feedback: Arc<Mutex<Option<ApplyResult>>>,
     pending: bool,
@@ -324,7 +337,11 @@ unsafe fn settings_dialog_proc_inner(
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, lparam.0);
         (*state).window_handle.attach(hwnd);
         let initial_config = (*state).initial_config.clone();
-        match initialize_controls(hwnd, &initial_config)
+        match (*state)
+            .frame
+            .create(hwnd)
+            .and_then(|()| (*state).frame.place_initially(hwnd))
+            .and_then(|()| initialize_controls(hwnd, &initial_config))
             .and_then(|()| initialize_launch_at_startup(hwnd, &mut *state))
             .and_then(|()| read_snapshot(hwnd))
         {
@@ -397,6 +414,16 @@ unsafe fn settings_dialog_proc_inner(
         WM_SETTINGS_FOCUS => {
             let _ = ShowWindow(hwnd, SW_RESTORE);
             let _ = SetForegroundWindow(hwnd);
+            1
+        }
+        WM_DPICHANGED => {
+            if (*state).frame.is_ready() && lparam.0 != 0 {
+                let suggested = *(lparam.0 as *const RECT);
+                let dpi = u32::from((wparam.0 & 0xffff) as u16);
+                if let Err(error) = (*state).frame.dpi_changed(hwnd, dpi, suggested) {
+                    show_native_error(hwnd, "Settings UI failed", &format!("{error:#}"));
+                }
+            }
             1
         }
         _ => 0,
@@ -834,6 +861,15 @@ fn initialize_controls(hwnd: HWND, config: &Config) -> Result<()> {
         IDC_MONITOR_SCOPE,
         &["Monitor under cursor", "All displays"],
     )?;
+    add_combo_items(
+        hwnd,
+        IDC_TRAY_LEFT_CLICK,
+        &[
+            "Capture a region",
+            "Capture the full screen",
+            "Show the menu",
+        ],
+    )?;
     install_shortcut_recorder(hwnd, IDC_FULLSCREEN_SHORTCUT)?;
     install_shortcut_recorder(hwnd, IDC_REGION_SHORTCUT)?;
     apply_config_to_controls(hwnd, config)
@@ -848,6 +884,7 @@ fn apply_config_to_controls(hwnd: HWND, config: &Config) -> Result<()> {
     set_text(hwnd, IDC_JPEG_QUALITY, &values.jpeg_quality)?;
     set_combo_selection(hwnd, IDC_PNG_COMPRESSION, values.png_compression_index)?;
     set_combo_selection(hwnd, IDC_MONITOR_SCOPE, values.monitor_scope_index)?;
+    set_combo_selection(hwnd, IDC_TRAY_LEFT_CLICK, values.tray_left_click_index)?;
     // SAFETY: the checkbox belongs to this initialized dialog.
     unsafe {
         CheckDlgButton(
@@ -901,6 +938,7 @@ fn read_settings_values(hwnd: HWND, current: &Config) -> Result<SettingsValues> 
         jpeg_quality,
         png_compression_index: combo_selection(hwnd, IDC_PNG_COMPRESSION)?,
         monitor_scope_index: combo_selection(hwnd, IDC_MONITOR_SCOPE)?,
+        tray_left_click_index: combo_selection(hwnd, IDC_TRAY_LEFT_CLICK)?,
         include_cursor,
         region_auto_copy,
         region_autosave,
@@ -919,6 +957,7 @@ struct SettingsValues {
     jpeg_quality: String,
     png_compression_index: usize,
     monitor_scope_index: usize,
+    tray_left_click_index: usize,
     include_cursor: bool,
     region_auto_copy: bool,
     region_autosave: bool,
@@ -941,6 +980,11 @@ impl SettingsValues {
                 PngCompression::Best => 2,
             },
             monitor_scope_index: usize::from(config.monitor_scope == MonitorScope::VirtualDesktop),
+            tray_left_click_index: match config.tray_left_click {
+                TrayLeftClick::Region => 0,
+                TrayLeftClick::FullScreen => 1,
+                TrayLeftClick::Menu => 2,
+            },
             include_cursor: config.include_cursor,
             region_auto_copy: config.region_auto_copy,
             region_autosave: config.region_autosave,
@@ -1000,6 +1044,17 @@ impl SettingsValues {
                 ));
             }
         };
+        let tray_left_click = match self.tray_left_click_index {
+            0 => TrayLeftClick::Region,
+            1 => TrayLeftClick::FullScreen,
+            2 => TrayLeftClick::Menu,
+            _ => {
+                return Err(SettingsInputError::new(
+                    IDC_TRAY_LEFT_CLICK,
+                    "Tray icon click selection is invalid",
+                ));
+            }
+        };
         let config = Config {
             config_version: CURRENT_CONFIG_VERSION,
             fullscreen_shortcut,
@@ -1015,6 +1070,7 @@ impl SettingsValues {
             last_editor_tool: self.last_editor_tool,
             editor_color: self.editor_color,
             editor_stroke_width: self.editor_stroke_width,
+            tray_left_click,
         };
         config.validate().map_err(|error| {
             let control_id = match &error {
@@ -1067,6 +1123,7 @@ struct ControlSnapshot {
     image_format: isize,
     png_compression: isize,
     monitor_scope: isize,
+    tray_left_click: isize,
     include_cursor: u32,
     region_auto_copy: u32,
     region_autosave: u32,
@@ -1095,6 +1152,16 @@ fn read_snapshot(hwnd: HWND) -> Result<ControlSnapshot> {
         },
         monitor_scope: unsafe {
             SendDlgItemMessageW(hwnd, IDC_MONITOR_SCOPE, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0
+        },
+        tray_left_click: unsafe {
+            SendDlgItemMessageW(
+                hwnd,
+                IDC_TRAY_LEFT_CLICK,
+                CB_GETCURSEL,
+                WPARAM(0),
+                LPARAM(0),
+            )
+            .0
         },
         include_cursor: unsafe { IsDlgButtonChecked(hwnd, IDC_INCLUDE_CURSOR) },
         region_auto_copy: unsafe { IsDlgButtonChecked(hwnd, IDC_REGION_AUTO_COPY) },
@@ -1234,7 +1301,7 @@ fn browse_for_directory(hwnd: HWND) -> Result<()> {
     let parent = DialogParent(hwnd);
     let mut picker = FileDialog::new()
         .set_parent(&parent)
-        .set_title("Choose Rustshot autosave folder");
+        .set_title("Choose the autosave folder");
     if current.is_dir() {
         picker = picker.set_directory(&current);
     }
@@ -1337,7 +1404,7 @@ fn set_text_wide(hwnd: HWND, control_id: i32, mut value: Vec<u16>) -> Result<()>
 
 unsafe fn confirm_discard(hwnd: HWND) -> bool {
     let text = wide_string("Discard unsaved settings changes?");
-    let title = wide_string("Rustshot Settings");
+    let title = wide_string(SETTINGS_TITLE);
     MessageBoxW(
         Some(hwnd),
         PCWSTR(text.as_ptr()),
@@ -1377,53 +1444,191 @@ fn hwnd_from_isize(value: isize) -> HWND {
     HWND(value as *mut _)
 }
 
+const SETTINGS_TITLE: &str = "RustShot Settings";
+const LABEL_WIDTH: i32 = 96;
+const FIELD_WIDTH: i32 = 104;
+const BUTTON_WIDTH: i32 = 58;
+
+/// Dialog layout in dialog units. Add a row here and everything below it
+/// moves; nothing is positioned by hand. Every mnemonic letter is unique.
+fn settings_spec() -> Spec {
+    let label = |text: &'static str| Cell::new(0, Kind::Label, text, Width::Fixed(LABEL_WIDTH));
+    let indent = || Cell::new(0, Kind::Spacer, "", Width::Fixed(LABEL_WIDTH));
+    let fill = |id, kind, text| Cell::new(id, kind, text, Width::Fill);
+    let fixed = |id, kind, text, width| Cell::new(id, kind, text, Width::Fixed(width));
+    let recorder = EditStyle::ReadOnly;
+
+    Spec {
+        width: 430,
+        sections: vec![
+            Section::Group(Group {
+                title: "General",
+                rows: vec![
+                    Row(vec![fill(
+                        IDC_LAUNCH_AT_STARTUP,
+                        Kind::Check,
+                        "&Launch RustShot when Windows starts",
+                    )]),
+                    Row(vec![
+                        label("&Tray icon left-click:"),
+                        fixed(IDC_TRAY_LEFT_CLICK, Kind::Combo, "", 143),
+                    ]),
+                ],
+            }),
+            Section::Group(Group {
+                title: "Keyboard shortcuts",
+                rows: vec![
+                    Row(vec![
+                        label("&Full-screen autosave:"),
+                        fill(IDC_FULLSCREEN_SHORTCUT, Kind::Edit(recorder), ""),
+                    ]),
+                    Row(vec![
+                        label("&Region selection:"),
+                        fill(IDC_REGION_SHORTCUT, Kind::Edit(recorder), ""),
+                    ]),
+                    Row(vec![
+                        indent(),
+                        fill(
+                            0,
+                            Kind::Hint(2),
+                            "Press the key combination you want, then release it, for example Ctrl+Shift+Backspace. Press Tab to move on.",
+                        ),
+                    ]),
+                ],
+            }),
+            Section::Group(Group {
+                title: "Capture",
+                rows: vec![
+                    Row(vec![
+                        label("Full-screen scop&e:"),
+                        fixed(IDC_MONITOR_SCOPE, Kind::Combo, "", 143),
+                        fill(IDC_INCLUDE_CURSOR, Kind::Check, "&Include mouse cursor"),
+                    ]),
+                    Row(vec![
+                        fill(IDC_REGION_AUTO_COPY, Kind::Check, "&Copy selected region automatically"),
+                        fill(IDC_REGION_AUTOSAVE, Kind::Check, "Save selected region &automatically"),
+                    ]),
+                    Row(vec![fill(
+                        0,
+                        Kind::Hint(1),
+                        "Either automatic action finishes right after you select a region and skips the editor.",
+                    )]),
+                ],
+            }),
+            Section::Group(Group {
+                title: "Saving and image quality",
+                rows: vec![
+                    Row(vec![
+                        label("Autosave f&older:"),
+                        fill(IDC_AUTOSAVE_DIRECTORY, Kind::Edit(EditStyle::Normal), ""),
+                        fixed(IDC_BROWSE_DIRECTORY, Kind::Button, "&Browse...", 55),
+                    ]),
+                    Row(vec![
+                        label("Image for&mat:"),
+                        fixed(IDC_IMAGE_FORMAT, Kind::Combo, "", FIELD_WIDTH),
+                        fill(IDC_JPEG_QUALITY_LABEL, Kind::Label, "&JPEG quality (1-100):"),
+                        fixed(IDC_JPEG_QUALITY, Kind::Edit(EditStyle::Number), "", 55),
+                    ]),
+                    Row(vec![
+                        Cell::new(IDC_PNG_COMPRESSION_LABEL, Kind::Label, "&PNG compression:", Width::Fixed(LABEL_WIDTH)),
+                        fixed(IDC_PNG_COMPRESSION, Kind::Combo, "", FIELD_WIDTH),
+                    ]),
+                    Row(vec![
+                        indent(),
+                        fill(
+                            IDC_PNG_HELP,
+                            Kind::Hint(1),
+                            "PNG is lossless; compression only changes speed and file size.",
+                        ),
+                    ]),
+                ],
+            }),
+            Section::Row(Row(vec![
+                fixed(IDC_RESTORE_DEFAULTS, Kind::Button, "Restore &defaults", 82),
+                fill(IDC_SETTINGS_STATUS, Kind::Label, ""),
+                fixed(IDOK, Kind::DefaultButton, "&Save", BUTTON_WIDTH),
+                fixed(IDCANCEL, Kind::Button, "Cancel", BUTTON_WIDTH),
+            ])),
+        ],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn resource_define(name: &str) -> i32 {
-        let resource = include_str!("../resources/settings.rc");
-        let value = resource
-            .lines()
-            .find_map(|line| {
-                let mut parts = line.split_whitespace();
-                (parts.next() == Some("#define") && parts.next() == Some(name))
-                    .then(|| parts.next())
-                    .flatten()
-            })
-            .unwrap_or_else(|| panic!("resource define {name} should exist"))
-            .trim_end_matches('L');
-        value
-            .parse()
-            .unwrap_or_else(|_| panic!("resource define {name} should be decimal"))
+    fn spec_cells() -> Vec<Cell> {
+        let layout = rustshot::layout::compute(&settings_spec());
+        layout.controls().map(|placed| placed.cell).collect()
     }
 
     #[test]
-    fn rust_and_resource_dialog_ids_stay_in_sync() {
-        let expected = [
-            ("IDD_SETTINGS", IDD_SETTINGS as i32),
-            ("IDC_FULLSCREEN_SHORTCUT", IDC_FULLSCREEN_SHORTCUT),
-            ("IDC_REGION_SHORTCUT", IDC_REGION_SHORTCUT),
-            ("IDC_AUTOSAVE_DIRECTORY", IDC_AUTOSAVE_DIRECTORY),
-            ("IDC_BROWSE_DIRECTORY", IDC_BROWSE_DIRECTORY),
-            ("IDC_IMAGE_FORMAT", IDC_IMAGE_FORMAT),
-            ("IDC_JPEG_QUALITY", IDC_JPEG_QUALITY),
-            ("IDC_PNG_COMPRESSION", IDC_PNG_COMPRESSION),
-            ("IDC_MONITOR_SCOPE", IDC_MONITOR_SCOPE),
-            ("IDC_INCLUDE_CURSOR", IDC_INCLUDE_CURSOR),
-            ("IDC_RESTORE_DEFAULTS", IDC_RESTORE_DEFAULTS),
-            ("IDC_SETTINGS_STATUS", IDC_SETTINGS_STATUS),
-            ("IDC_JPEG_QUALITY_LABEL", IDC_JPEG_QUALITY_LABEL),
-            ("IDC_PNG_COMPRESSION_LABEL", IDC_PNG_COMPRESSION_LABEL),
-            ("IDC_PNG_HELP", IDC_PNG_HELP),
-            ("IDC_REGION_AUTO_COPY", IDC_REGION_AUTO_COPY),
-            ("IDC_REGION_AUTOSAVE", IDC_REGION_AUTOSAVE),
-            ("IDC_LAUNCH_AT_STARTUP", IDC_LAUNCH_AT_STARTUP),
-        ];
-
-        for (name, value) in expected {
-            assert_eq!(resource_define(name), value, "resource ID {name} drifted");
+    fn every_control_the_code_touches_is_in_the_layout() {
+        let ids: Vec<i32> = spec_cells().iter().map(|cell| cell.id).collect();
+        for id in INTERACTIVE_CONTROLS.into_iter().chain([
+            IDC_SETTINGS_STATUS,
+            IDC_JPEG_QUALITY_LABEL,
+            IDC_PNG_COMPRESSION_LABEL,
+            IDC_PNG_HELP,
+            IDCANCEL,
+        ]) {
+            assert!(ids.contains(&id), "control {id} is missing from the layout");
         }
+    }
+
+    #[test]
+    fn control_ids_are_unique() {
+        let mut ids: Vec<i32> = spec_cells()
+            .iter()
+            .map(|cell| cell.id)
+            .filter(|id| *id != 0)
+            .collect();
+        let count = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), count);
+    }
+
+    #[test]
+    fn mnemonics_are_unique_so_every_accelerator_has_one_target() {
+        let mut seen = std::collections::BTreeMap::new();
+        for cell in spec_cells() {
+            if let Some(letter) = rustshot::layout::mnemonic(cell.text) {
+                assert!(
+                    seen.insert(letter, cell.text).is_none(),
+                    "mnemonic {letter} is used twice, including by {:?}",
+                    cell.text
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn enter_saves_and_escape_cancels() {
+        let cells = spec_cells();
+        let default_buttons: Vec<_> = cells
+            .iter()
+            .filter(|cell| cell.kind == Kind::DefaultButton)
+            .collect();
+        assert_eq!(default_buttons.len(), 1);
+        assert_eq!(default_buttons[0].id, IDOK);
+        assert!(cells
+            .iter()
+            .any(|cell| cell.id == IDCANCEL && cell.kind == Kind::Button));
+    }
+
+    #[test]
+    fn tab_order_starts_with_the_first_option_and_ends_with_the_buttons() {
+        let ids: Vec<i32> = rustshot::layout::compute(&settings_spec())
+            .controls()
+            .filter(|placed| placed.cell.kind.is_tab_stop())
+            .map(|placed| placed.cell.id)
+            .collect();
+        assert_eq!(ids.first(), Some(&IDC_LAUNCH_AT_STARTUP));
+        assert_eq!(
+            &ids[ids.len() - 3..],
+            &[IDC_RESTORE_DEFAULTS, IDOK, IDCANCEL]
+        );
     }
 
     #[test]
@@ -1567,6 +1772,7 @@ mod tests {
             last_editor_tool: rustshot::config::EditorTool::Pixelate,
             editor_color: rustshot::config::RgbColor::new(12, 34, 56),
             editor_stroke_width: 3,
+            tray_left_click: TrayLeftClick::FullScreen,
         };
 
         let actual = SettingsValues::from_config(&expected)
