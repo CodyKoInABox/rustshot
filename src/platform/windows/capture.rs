@@ -1,4 +1,8 @@
 //! One-shot Windows monitor capture with optional native cursor compositing.
+//!
+//! Each monitor is copied with one GDI `BitBlt`; `GetDIBits` then writes the
+//! pixels straight into the frame buffer, which is converted to opaque RGBA in
+//! place.
 
 #![allow(unsafe_code)]
 
@@ -8,10 +12,13 @@ use anyhow::{bail, Context, Result};
 use windows::{
     core::Error as WindowsError,
     Win32::{
-        Foundation::POINT,
+        Foundation::{LPARAM, POINT, RECT},
         Graphics::Gdi::{
-            CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetObjectW,
-            SelectObject, BITMAP, BITMAPINFO, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
+            BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC,
+            DeleteObject, EnumDisplayMonitors, GdiFlush, GetDC, GetDIBits, GetMonitorInfoW,
+            GetObjectW, MonitorFromPoint, PatBlt, ReleaseDC, SelectObject, BITMAP, BITMAPINFO,
+            BI_RGB, BLACKNESS, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO,
+            MONITOR_DEFAULTTONULL, SRCCOPY,
         },
         UI::WindowsAndMessaging::{
             DrawIconEx, GetCursorInfo, GetCursorPos, GetIconInfo, CURSORINFO, CURSOR_SHOWING,
@@ -19,7 +26,6 @@ use windows::{
         },
     },
 };
-use xcap::Monitor;
 
 use crate::frame::{Frame, PhysicalPoint};
 
@@ -54,9 +60,13 @@ pub fn capture_monitor_at(x: i32, y: i32) -> Result<Frame> {
 
 /// Captures the monitor containing a previously sampled desktop point.
 pub fn capture_monitor_at_with_cursor(x: i32, y: i32, include_cursor: bool) -> Result<Frame> {
-    let monitor = Monitor::from_point(x, y)
-        .with_context(|| format!("no capturable monitor contains ({x}, {y})"))?;
-    let frame = capture_monitor(&monitor)?;
+    // SAFETY: MonitorFromPoint has no pointer arguments.
+    let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL) };
+    if monitor.is_invalid() {
+        bail!("no capturable monitor contains ({x}, {y})");
+    }
+    let bounds = monitor_rect(monitor)?;
+    let frame = capture_desktop_rects(bounds, &[bounds])?;
     include_cursor_if_requested(frame, include_cursor)
 }
 
@@ -68,69 +78,229 @@ pub fn capture_virtual_desktop() -> Result<Frame> {
 
 /// Captures the virtual desktop and optionally composites the native pointer.
 pub fn capture_virtual_desktop_with_cursor(include_cursor: bool) -> Result<Frame> {
-    let monitors = Monitor::all().context("failed to enumerate monitors")?;
-    if monitors.is_empty() {
+    let monitors = monitor_rects()?;
+    let Some(first) = monitors.first().copied() else {
         bail!("Windows reported no capturable monitors");
-    }
-
-    let mut captures = Vec::with_capacity(monitors.len());
-    let mut left = i64::MAX;
-    let mut top = i64::MAX;
-    let mut right = i64::MIN;
-    let mut bottom = i64::MIN;
-
-    for monitor in monitors {
-        let x = monitor.x().context("failed to read monitor x coordinate")?;
-        let y = monitor.y().context("failed to read monitor y coordinate")?;
-        let image = monitor
-            .capture_image()
-            .with_context(|| format!("failed to capture monitor at physical origin ({x}, {y})"))?;
-        let width = image.width();
-        let height = image.height();
-        if width == 0 || height == 0 {
-            bail!("monitor at ({x}, {y}) returned an empty capture");
-        }
-
-        let monitor_right = i64::from(x) + i64::from(width);
-        let monitor_bottom = i64::from(y) + i64::from(height);
-        left = left.min(i64::from(x));
-        top = top.min(i64::from(y));
-        right = right.max(monitor_right);
-        bottom = bottom.max(monitor_bottom);
-        captures.push(CapturedMonitor {
-            x,
-            y,
-            width,
-            height,
-            rgba: image.into_raw(),
-        });
-    }
-
-    let width =
-        u32::try_from(right - left).context("virtual desktop width is not representable")?;
-    let height =
-        u32::try_from(bottom - top).context("virtual desktop height is not representable")?;
-    let origin = PhysicalPoint::new(
-        i32::try_from(left).context("virtual desktop x origin is not representable")?,
-        i32::try_from(top).context("virtual desktop y origin is not representable")?,
-    );
-    let byte_len = rgba_len(width, height)?;
-    let mut rgba = vec![0_u8; byte_len];
-
-    let destination_stride = usize::try_from(width)
-        .context("virtual desktop width does not fit this platform")?
-        .checked_mul(RGBA_CHANNELS)
-        .context("virtual desktop row size overflow")?;
-
-    for capture in captures {
-        composite_monitor(&capture, left, top, destination_stride, &mut rgba)?;
-    }
-    // Runs after compositing: monitor pixels carry the capture's alpha, and gaps
-    // between irregular monitor layouts must stay visible black, not transparent.
-    force_opaque_alpha(&mut rgba);
-
-    let frame = Frame::new(origin, width, height, rgba).context("invalid virtual desktop frame")?;
+    };
+    let bounds = monitors.iter().fold(first, |union, rect| RECT {
+        left: union.left.min(rect.left),
+        top: union.top.min(rect.top),
+        right: union.right.max(rect.right),
+        bottom: union.bottom.max(rect.bottom),
+    });
+    let frame = capture_desktop_rects(bounds, &monitors)?;
     include_cursor_if_requested(frame, include_cursor)
+}
+
+/// Copies each monitor rectangle of the desktop into one frame covering
+/// `bounds`. Pixels outside every monitor stay opaque black.
+fn capture_desktop_rects(bounds: RECT, monitors: &[RECT]) -> Result<Frame> {
+    let width = u32::try_from(i64::from(bounds.right) - i64::from(bounds.left))
+        .ok()
+        .filter(|width| *width > 0)
+        .context("capture area has no width")?;
+    let height = u32::try_from(i64::from(bounds.bottom) - i64::from(bounds.top))
+        .ok()
+        .filter(|height| *height > 0)
+        .context("capture area has no height")?;
+    let len = rgba_len(width, height)?;
+    let gdi_width = i32::try_from(width).context("capture width exceeds the GDI limit")?;
+    let gdi_height = i32::try_from(height).context("capture height exceeds the GDI limit")?;
+    let screen = ScreenDc::acquire()?;
+    let target = CompatibleBitmap::new(&screen, gdi_width, gdi_height)?;
+    if monitors.len() > 1 {
+        // Gaps between irregular monitor layouts must be opaque black.
+        // SAFETY: the memory DC is valid and has the bitmap selected.
+        unsafe { PatBlt(target.dc, 0, 0, gdi_width, gdi_height, BLACKNESS) }
+            .ok()
+            .context("failed to clear the virtual desktop capture")?;
+    }
+    for monitor in monitors {
+        // SAFETY: both DCs are valid for the call; GDI clips the copy to the
+        // destination bitmap and reads physical desktop coordinates.
+        unsafe {
+            BitBlt(
+                target.dc,
+                monitor.left - bounds.left,
+                monitor.top - bounds.top,
+                monitor.right - monitor.left,
+                monitor.bottom - monitor.top,
+                Some(screen.0),
+                monitor.left,
+                monitor.top,
+                SRCCOPY,
+            )
+        }
+        .with_context(|| {
+            format!(
+                "failed to capture the monitor at ({}, {})",
+                monitor.left, monitor.top
+            )
+        })?;
+    }
+
+    // GetDIBits writes top-down BGRA rows straight into the frame's buffer.
+    let mut pixels = vec![0_u8; len];
+    let mut info = BITMAPINFO::default();
+    info.bmiHeader.biSize = u32::try_from(size_of_val(&info.bmiHeader))
+        .expect("BITMAPINFOHEADER structure size always fits u32");
+    info.bmiHeader.biWidth = gdi_width;
+    info.bmiHeader.biHeight = -gdi_height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB.0;
+    // SAFETY: `pixels` holds exactly height rows of width 32-bit pixels, as
+    // described by `info`, and the bitmap is not selected for drawing elsewhere.
+    let rows = unsafe {
+        GetDIBits(
+            target.dc,
+            target.bitmap,
+            0,
+            height,
+            Some(pixels.as_mut_ptr().cast()),
+            &mut info,
+            DIB_RGB_COLORS,
+        )
+    };
+    if u32::try_from(rows).ok() != Some(height) {
+        return Err(WindowsError::from_thread()).context("failed to read the captured pixels");
+    }
+    drop(target);
+    drop(screen);
+    // Screen captures do not reliably fill the alpha byte; zero alpha would
+    // make PNG files and clipboard consumers treat the screenshot as transparent.
+    bgra_to_opaque_rgba_in_place(&mut pixels);
+    Frame::new(
+        PhysicalPoint::new(bounds.left, bounds.top),
+        width,
+        height,
+        pixels,
+    )
+    .context("screen capture produced an invalid frame")
+}
+
+/// Converts BGRA to RGBA in place and forces an opaque alpha byte.
+fn bgra_to_opaque_rgba_in_place(pixels: &mut [u8]) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        *pixel = [pixel[2], pixel[1], pixel[0], u8::MAX];
+    }
+}
+
+/// A screen-compatible bitmap selected into its own memory DC.
+struct CompatibleBitmap {
+    dc: HDC,
+    bitmap: HBITMAP,
+    previous: HGDIOBJ,
+}
+
+impl CompatibleBitmap {
+    fn new(screen: &ScreenDc, width: i32, height: i32) -> Result<Self> {
+        // SAFETY: `screen.0` is a valid screen DC.
+        let dc = unsafe { CreateCompatibleDC(Some(screen.0)) };
+        if dc.is_invalid() {
+            return Err(WindowsError::from_thread()).context("failed to create a capture DC");
+        }
+        // SAFETY: `screen.0` is a valid screen DC and the size is positive.
+        let bitmap = unsafe { CreateCompatibleBitmap(screen.0, width, height) };
+        if bitmap.is_invalid() {
+            // SAFETY: `dc` was created above and owns no selection.
+            let _ = unsafe { DeleteDC(dc) };
+            return Err(WindowsError::from_thread()).context("failed to create a capture bitmap");
+        }
+        // SAFETY: both handles are valid and the bitmap is not selected elsewhere.
+        let previous = unsafe { SelectObject(dc, HGDIOBJ(bitmap.0)) };
+        if previous.is_invalid() {
+            // SAFETY: selection failed, so both objects are still independently owned.
+            let _ = unsafe { DeleteObject(HGDIOBJ(bitmap.0)) };
+            let _ = unsafe { DeleteDC(dc) };
+            return Err(WindowsError::from_thread()).context("failed to select the capture bitmap");
+        }
+        Ok(Self {
+            dc,
+            bitmap,
+            previous,
+        })
+    }
+}
+
+impl Drop for CompatibleBitmap {
+    fn drop(&mut self) {
+        // SAFETY: restores the original selection before deleting owned objects.
+        unsafe {
+            let _ = SelectObject(self.dc, self.previous);
+            let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+fn monitor_rect(monitor: HMONITOR) -> Result<RECT> {
+    let mut info = MONITORINFO {
+        cbSize: u32::try_from(size_of::<MONITORINFO>()).expect("MONITORINFO size fits u32"),
+        ..Default::default()
+    };
+    // SAFETY: `info` is a writable MONITORINFO with its size set.
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return Err(WindowsError::from_thread()).context("failed to read the monitor bounds");
+    }
+    Ok(info.rcMonitor)
+}
+
+/// Bounds of every attached monitor in physical desktop pixels.
+fn monitor_rects() -> Result<Vec<RECT>> {
+    unsafe extern "system" fn collect(
+        _monitor: HMONITOR,
+        _dc: HDC,
+        rect: *mut RECT,
+        state: LPARAM,
+    ) -> windows::core::BOOL {
+        // SAFETY: `state` is the Vec pointer passed below, alive for the whole
+        // enumeration, and Windows passes a valid monitor rectangle.
+        unsafe {
+            let rects = &mut *(state.0 as *mut Vec<RECT>);
+            if let Some(rect) = rect.as_ref() {
+                rects.push(*rect);
+            }
+        }
+        true.into()
+    }
+
+    let mut rects: Vec<RECT> = Vec::new();
+    // SAFETY: the callback only touches `rects` through the LPARAM pointer
+    // while EnumDisplayMonitors runs synchronously on this thread.
+    unsafe {
+        EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect),
+            LPARAM(std::ptr::from_mut(&mut rects) as isize),
+        )
+    }
+    .ok()
+    .context("failed to enumerate monitors")?;
+    rects.retain(|rect| rect.right > rect.left && rect.bottom > rect.top);
+    Ok(rects)
+}
+
+/// The screen device context, released on drop.
+struct ScreenDc(HDC);
+
+impl ScreenDc {
+    fn acquire() -> Result<Self> {
+        // SAFETY: a null window requests the DC for the entire screen.
+        let dc = unsafe { GetDC(None) };
+        if dc.is_invalid() {
+            return Err(WindowsError::from_thread()).context("failed to open the screen");
+        }
+        Ok(Self(dc))
+    }
+}
+
+impl Drop for ScreenDc {
+    fn drop(&mut self) {
+        // SAFETY: the DC came from GetDC(None) and is released exactly once.
+        let _ = unsafe { ReleaseDC(None, self.0) };
+    }
 }
 
 fn cursor_position() -> Result<POINT> {
@@ -317,82 +487,6 @@ fn swap_red_blue_opaque(source: &[u8], destination: &mut [u8]) {
     }
 }
 
-fn capture_monitor(monitor: &Monitor) -> Result<Frame> {
-    let x = monitor.x().context("failed to read monitor x coordinate")?;
-    let y = monitor.y().context("failed to read monitor y coordinate")?;
-    let image = monitor
-        .capture_image()
-        .with_context(|| format!("failed to capture monitor at ({x}, {y})"))?;
-
-    let width = image.width();
-    let height = image.height();
-    let mut rgba = image.into_raw();
-    force_opaque_alpha(&mut rgba);
-    Frame::new(PhysicalPoint::new(x, y), width, height, rgba)
-        .context("monitor capture returned an invalid frame")
-}
-
-/// Screen captures do not reliably fill the alpha byte. Leaving it at zero makes
-/// PNG files and clipboard consumers treat the screenshot as transparent.
-fn force_opaque_alpha(rgba: &mut [u8]) {
-    for alpha in rgba.iter_mut().skip(3).step_by(RGBA_CHANNELS) {
-        *alpha = u8::MAX;
-    }
-}
-
-fn composite_monitor(
-    capture: &CapturedMonitor,
-    virtual_left: i64,
-    virtual_top: i64,
-    destination_stride: usize,
-    destination: &mut [u8],
-) -> Result<()> {
-    let source_stride = usize::try_from(capture.width)
-        .context("monitor width does not fit this platform")?
-        .checked_mul(RGBA_CHANNELS)
-        .context("monitor row size overflow")?;
-    let expected_source_len = rgba_len(capture.width, capture.height)?;
-    if capture.rgba.len() != expected_source_len {
-        bail!(
-            "monitor capture buffer has {} bytes, expected {expected_source_len}",
-            capture.rgba.len()
-        );
-    }
-
-    let x_offset = usize::try_from(i64::from(capture.x) - virtual_left)
-        .context("monitor has an invalid virtual-desktop x offset")?;
-    let y_offset = usize::try_from(i64::from(capture.y) - virtual_top)
-        .context("monitor has an invalid virtual-desktop y offset")?;
-    let x_bytes = x_offset
-        .checked_mul(RGBA_CHANNELS)
-        .context("monitor destination x offset overflow")?;
-    let row_count =
-        usize::try_from(capture.height).context("monitor height does not fit this platform")?;
-
-    for row in 0..row_count {
-        let source_start = row
-            .checked_mul(source_stride)
-            .context("monitor source row offset overflow")?;
-        let source_end = source_start
-            .checked_add(source_stride)
-            .context("monitor source row end overflow")?;
-        let destination_start = y_offset
-            .checked_add(row)
-            .and_then(|row| row.checked_mul(destination_stride))
-            .and_then(|row| row.checked_add(x_bytes))
-            .context("monitor destination row offset overflow")?;
-        let destination_end = destination_start
-            .checked_add(source_stride)
-            .context("monitor destination row end overflow")?;
-        let output = destination
-            .get_mut(destination_start..destination_end)
-            .context("monitor lies outside the virtual desktop buffer")?;
-        output.copy_from_slice(&capture.rgba[source_start..source_end]);
-    }
-
-    Ok(())
-}
-
 fn rgba_len(width: u32, height: u32) -> Result<usize> {
     usize::try_from(width)
         .ok()
@@ -403,14 +497,6 @@ fn rgba_len(width: u32, height: u32) -> Result<usize> {
         })
         .and_then(|pixels| pixels.checked_mul(RGBA_CHANNELS))
         .context("capture buffer size overflow")
-}
-
-struct CapturedMonitor {
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
-    rgba: Vec<u8>,
 }
 
 struct OwnedIconInfo(ICONINFO);
@@ -556,8 +642,7 @@ impl Drop for DibSurface {
 #[cfg(test)]
 mod tests {
     use super::{
-        composite_cursor_patch, composite_monitor, force_opaque_alpha, rgba_len, CapturedMonitor,
-        OwnedIconInfo, PatchRect,
+        bgra_to_opaque_rgba_in_place, composite_cursor_patch, rgba_len, OwnedIconInfo, PatchRect,
     };
     use crate::frame::{Frame, PhysicalPoint};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -628,63 +713,12 @@ mod tests {
     }
 
     #[test]
-    fn forced_alpha_makes_every_capture_pixel_opaque() {
-        let mut rgba = vec![10, 20, 30, 0, 40, 50, 60, 0];
+    fn capture_conversion_swaps_red_and_blue_and_forces_opaque_alpha() {
+        let mut pixels = [30, 20, 10, 0, 60, 50, 40, 7];
 
-        force_opaque_alpha(&mut rgba);
+        bgra_to_opaque_rgba_in_place(&mut pixels);
 
-        assert_eq!(rgba, [10, 20, 30, 255, 40, 50, 60, 255]);
-    }
-
-    #[test]
-    fn composited_zero_alpha_monitor_pixels_become_opaque() {
-        let capture = CapturedMonitor {
-            x: 0,
-            y: 0,
-            width: 1,
-            height: 1,
-            rgba: vec![1, 2, 3, 0],
-        };
-        let mut destination = vec![0; 4];
-
-        composite_monitor(&capture, 0, 0, 4, &mut destination)
-            .expect("valid monitor should composite");
-        force_opaque_alpha(&mut destination);
-
-        assert_eq!(destination, [1, 2, 3, 255]);
-    }
-
-    #[test]
-    fn monitor_pixels_are_composited_at_their_virtual_desktop_offset() {
-        let capture = CapturedMonitor {
-            x: -1,
-            y: 2,
-            width: 2,
-            height: 1,
-            rgba: vec![1, 2, 3, 4, 5, 6, 7, 8],
-        };
-        let mut destination = vec![0; 4 * 2 * 4];
-
-        composite_monitor(&capture, -2, 1, 4 * 4, &mut destination)
-            .expect("valid monitor should composite");
-
-        assert_eq!(&destination[20..28], capture.rgba.as_slice());
-        assert!(destination[..20].iter().all(|byte| *byte == 0));
-        assert!(destination[28..].iter().all(|byte| *byte == 0));
-    }
-
-    #[test]
-    fn monitor_compositing_rejects_a_malformed_capture_buffer() {
-        let capture = CapturedMonitor {
-            x: 0,
-            y: 0,
-            width: 2,
-            height: 2,
-            rgba: vec![0; 3],
-        };
-        let mut destination = vec![0; 2 * 2 * 4];
-
-        assert!(composite_monitor(&capture, 0, 0, 2 * 4, &mut destination).is_err());
+        assert_eq!(pixels, [10, 20, 30, 255, 40, 50, 60, 255]);
     }
 
     #[test]
