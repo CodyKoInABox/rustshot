@@ -10,7 +10,6 @@ internal Rust library crate.
 
 - With the **Select tool and nothing selected, the arrow keys move the capture region** by 1 px
   (10 px with Shift), as they already did with Crop. The move can be undone.
-
 - **Dark mode** for Settings and the tray menu. They follow the Windows app theme
   (Settings > Personalization > Colors) and switch live when it changes. A new **Color theme**
   setting (`theme` = `"system"`, `"light"` or `"dark"` in `config.toml`, omitted while it is the default
@@ -86,6 +85,13 @@ internal Rust library crate.
 
 ### Changed
 
+- **The editor repaints only what changed.** Drawing, shape previews, dragging or resizing an
+  object, typing, popups, tooltips, toolbar hover and region resizing now repaint (and present)
+  just the affected pixels instead of the whole screen. In a headless benchmark of the editor's
+  paint code (median per frame, no GPU or window), a pen stroke went from 1.9 ms to 0.08 ms at
+  1080p and from about 8 ms to 0.1 ms at 4K; resizing the capture region, the heaviest case, went
+  from about 12 ms to 2.3 ms at 4K. A test compares every frame of a scripted editing session with a
+  full repaint at 100%, 150% and 200% scaling.
 - Copying a screenshot is faster. The clipboard PNG is now compressed in parallel bands (zlib level 1,
   Sub filter, plain RGB instead of RGBA), the bitmap is converted on several threads, and the editor
   no longer copies the whole image when you press copy, save or print. On a 3840x2160 screenshot under

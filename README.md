@@ -42,6 +42,8 @@ These changes are on `main` and ship with the next release:
 - Redesigned Settings dialog and tray menu, with quick toggles, a configurable left-click action,
   friendly shortcut labels, and a first-run tip.
 - Faster PNG saving, faster release builds overall, and less repainting while dragging a selection.
+- A lighter editor: drawing, previews, dragging, typing and hovering repaint only the pixels that
+  changed, so each editor frame does far less work, especially on 4K screens.
 
 See the [changelog](CHANGELOG.md) for details.
 
