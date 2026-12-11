@@ -83,12 +83,6 @@ const MENU_CLOSE: usize = 4;
 /// Opacity items are numbered `MENU_OPACITY_BASE + percent`.
 const MENU_OPACITY_BASE: usize = 1000;
 
-const LABEL_COPY: &str = "Copy\tCtrl+C";
-const LABEL_SAVE: &str = "Save As...\tCtrl+S";
-const LABEL_ACTUAL_SIZE: &str = "Zoom 100%\t1";
-const LABEL_OPACITY: &str = "Opacity";
-const LABEL_CLOSE: &str = "Close\tEsc";
-
 /// Opacity choices in percent, the first being the default.
 pub const OPACITY_CHOICES: [u8; 5] = [100, 90, 75, 50, 25];
 const MIN_OPACITY: u8 = 10;
@@ -663,8 +657,18 @@ impl Pin {
                     &format!("{percent}%"),
                 );
             }
-            append(menu, MF_STRING, MENU_COPY, LABEL_COPY);
-            append(menu, MF_STRING, MENU_SAVE, LABEL_SAVE);
+            append(
+                menu,
+                MF_STRING,
+                MENU_COPY,
+                crate::i18n::text(crate::i18n::Msg::PinCopy),
+            );
+            append(
+                menu,
+                MF_STRING,
+                MENU_SAVE,
+                crate::i18n::text(crate::i18n::Msg::PinSave),
+            );
             append(menu, MF_SEPARATOR, 0, "");
             let at_actual = (self.zoom.get() - 1.0).abs() < f64::EPSILON;
             let flags = if at_actual {
@@ -672,17 +676,27 @@ impl Pin {
             } else {
                 MF_STRING
             };
-            append(menu, flags, MENU_ACTUAL_SIZE, LABEL_ACTUAL_SIZE);
+            append(
+                menu,
+                flags,
+                MENU_ACTUAL_SIZE,
+                crate::i18n::text(crate::i18n::Msg::PinActualSize),
+            );
             if !opacity.is_invalid() {
                 append(
                     menu,
                     MF_STRING | MF_POPUP,
                     opacity.0 as usize,
-                    LABEL_OPACITY,
+                    crate::i18n::text(crate::i18n::Msg::PinOpacity),
                 );
             }
             append(menu, MF_SEPARATOR, 0, "");
-            append(menu, MF_STRING, MENU_CLOSE, LABEL_CLOSE);
+            append(
+                menu,
+                MF_STRING,
+                MENU_CLOSE,
+                crate::i18n::text(crate::i18n::Msg::PinClose),
+            );
             // The window must be in front or the menu will not close on an outside click.
             let _ = SetForegroundWindow(hwnd);
             let chosen = TrackPopupMenu(

@@ -38,6 +38,13 @@ captured pixels and clipboard contents are never logged.
 ## Modules
 
 - `config`: validated, atomically persisted settings, editor preferences, and shortcut parsing.
+- `i18n`: interface text. One `messages!` table maps each message id to its English and Brazilian
+  Portuguese text and expands to an enum plus two static string arrays, so a lookup is an array
+  index and nothing is allocated unless the text has `{0}`-style arguments. Portuguese entries left
+  empty fall back to English. The language is the Windows display language (`GetUserDefaultUILanguage`,
+  any `pt-*` gives pt-BR) unless `language` in the config says otherwise; Settings applies a change
+  with `set_language`, and the UI reads the current language each time it builds text. Log lines and
+  configuration keys are not translated.
 - `platform/windows/theme`: the dark theme. A pure `resolve` picks the look from the setting, the
   Windows app mode (`AppsUseLightTheme) and high contrast; the glue sets the title bar
   (DWMWA_USE_IMMERSIVE_DARK_MODE), per-control themes (`DarkMode_Explorer`, `DarkMode_CFD`), WM_CTLCOLOR*

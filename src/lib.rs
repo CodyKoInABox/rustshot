@@ -5,6 +5,7 @@ pub mod config;
 pub mod dib;
 pub mod encode;
 pub mod frame;
+pub mod i18n;
 pub mod layout;
 pub mod menu_icons;
 pub mod png_parallel;

@@ -15,8 +15,13 @@ mod settings;
 mod single_instance;
 
 #[cfg(target_os = "windows")]
+use rustshot::i18n::{text as tr, Msg};
+
+#[cfg(target_os = "windows")]
 fn main() {
     diagnostics::initialize();
+    // Until the settings are read, dialogs follow the Windows display language.
+    rustshot::i18n::set_language(rustshot::i18n::system_language());
     install_panic_dialog();
     let launched_by_autostart = rustshot::platform::windows::autostart::launched_by_autostart();
     let _single_instance = match single_instance::SingleInstance::acquire() {
@@ -26,10 +31,8 @@ fn main() {
         Ok(None) => {
             rfd::MessageDialog::new()
                 .set_level(rfd::MessageLevel::Info)
-                .set_title("RustShot is already running")
-                .set_description(
-                    "RustShot is already running in this Windows session. Use its tray icon or your capture shortcuts.",
-                )
+                .set_title(tr(Msg::AlreadyRunningTitle))
+                .set_description(tr(Msg::AlreadyRunningText))
                 .show();
             return;
         }
@@ -37,7 +40,7 @@ fn main() {
             diagnostics::record_error("Single-instance check failed", &error.to_string());
             rfd::MessageDialog::new()
                 .set_level(rfd::MessageLevel::Error)
-                .set_title("RustShot could not start")
+                .set_title(tr(Msg::CouldNotStart))
                 .set_description(error.to_string())
                 .show();
             std::process::exit(1);
@@ -58,7 +61,7 @@ fn main() {
         diagnostics::record_error("RustShot could not start", &error.to_string());
         rfd::MessageDialog::new()
             .set_level(rfd::MessageLevel::Error)
-            .set_title("RustShot could not start")
+            .set_title(tr(Msg::CouldNotStart))
             .set_description(error.to_string())
             .show();
         std::process::exit(1);
@@ -71,7 +74,7 @@ fn install_panic_dialog() {
         diagnostics::record_error("Unexpected panic", &panic.to_string());
         rfd::MessageDialog::new()
             .set_level(rfd::MessageLevel::Error)
-            .set_title("RustShot ran into an unexpected error")
+            .set_title(tr(Msg::UnexpectedError))
             .set_description(panic.to_string())
             .show();
     }));
