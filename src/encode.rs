@@ -188,21 +188,15 @@ pub fn encode(frame: &Frame, options: EncodeOptions) -> Result<Vec<u8>, EncodeEr
     Ok(encoded)
 }
 
-/// From this many threads on, the clipboard PNG uses zlib level 1; below it, fdeflate.
-///
-/// Both run in bands with Sub filtering. fdeflate (literals and zero runs only) is 2x faster
-/// than zlib level 1 on one or two cores and still ahead on four, and zlib level 1 needs the
-/// extra cores to catch up while writing 25% to 85% smaller files on UI content. Measured in
-/// `examples/png_bench.rs` and `examples/perf_bench.rs`.
-const ZLIB_CLIPBOARD_MIN_THREADS: usize = 8;
-
 /// Encodes an opaque PNG for the clipboard's registered "PNG" format.
 ///
 /// Copy latency matters more than size here. Bands are filtered with Sub only and compressed
-/// across `threads` threads: with fdeflate on up to seven, which is never slower than the old
-/// single-threaded png crate path on any core count, and with zlib level 1 on eight or more,
-/// where its smaller output costs nothing extra. Alpha is dropped inside the workers: the PNG
-/// is plain 8-bit RGB, matching the opaque DIB published alongside.
+/// with fdeflate (literals and zero runs, no matching) across `threads` threads. Measured on
+/// a 3840x2160 corpus, that is about 1.5x to 1.8x faster in total than zlib level 1 at 1, 2, 4
+/// and 8 threads, and matches the png crate's single-threaded fdeflate path this replaced on
+/// one core (a few percent slower on mostly flat images); the files are about a third larger
+/// than zlib level 1 on UI content. Alpha is dropped inside the workers: the PNG is plain 8-bit RGB, matching
+/// the opaque DIB published alongside.
 #[must_use]
 pub fn encode_clipboard_png(frame: &Frame, threads: usize) -> Vec<u8> {
     encode_png(
@@ -210,11 +204,7 @@ pub fn encode_clipboard_png(frame: &Frame, threads: usize) -> Vec<u8> {
         frame.height(),
         Pixels::OpaqueRgba(frame.rgba()),
         Settings {
-            compression: if threads >= ZLIB_CLIPBOARD_MIN_THREADS {
-                Compression::Zlib(1)
-            } else {
-                Compression::Fdeflate
-            },
+            compression: Compression::Fdeflate,
             threads,
             filtering: Filtering::Sub,
         },
