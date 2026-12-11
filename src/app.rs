@@ -3,6 +3,7 @@
 use std::{
     path::{Path, PathBuf},
     process::Command,
+    rc::Rc,
     sync::atomic::{AtomicBool, AtomicU8, Ordering},
     thread,
 };
@@ -24,6 +25,7 @@ use rustshot::{
         },
         clipboard::{copy_to_clipboard, CopyOptions},
         clock::LocalTime,
+        pin::{pin_frame, PinAction, PinHost},
         print::{print_frame, PrintOutcome},
         theme,
         windows_list::snap_window_rects,
@@ -106,17 +108,22 @@ fn launch_at_startup_enabled() -> bool {
     }
 }
 
-/// Brings the tray menu up to date just before Windows shows it.
-fn refresh_tray_menu() {
-    let busy = MENU_BUSY.load(Ordering::Relaxed);
-    let settings_open = MENU_SETTINGS_OPEN.load(Ordering::Relaxed);
-    let startup = launch_at_startup_enabled();
-    // Cheap unless the theme or the Windows app mode changed since the last menu.
+/// Makes popup menus (the tray's and the pins') follow the theme setting. Cheap unless the
+/// theme or the Windows app mode changed since the last menu.
+fn apply_menu_theme() {
     theme::update_menu_theme(match MENU_THEME.load(Ordering::Relaxed) {
         1 => ThemeMode::Light,
         2 => ThemeMode::Dark,
         _ => ThemeMode::System,
     });
+}
+
+/// Brings the tray menu up to date just before Windows shows it.
+fn refresh_tray_menu() {
+    let busy = MENU_BUSY.load(Ordering::Relaxed);
+    let settings_open = MENU_SETTINGS_OPEN.load(Ordering::Relaxed);
+    let startup = launch_at_startup_enabled();
+    apply_menu_theme();
     TRAY_MENU.with(|menu| {
         if let Some(items) = menu.borrow().as_ref() {
             items.startup.set_checked(startup);
@@ -190,6 +197,8 @@ enum CaptureKind {
 enum SaveOrigin {
     Autosave,
     Editor,
+    /// Saved from a pinned screenshot's menu; no editor is waiting on the result.
+    Pin,
 }
 
 enum AppEvent {
@@ -212,6 +221,11 @@ enum AppEvent {
     },
     PrintFinished {
         result: Result<PrintOutcome, String>,
+    },
+    /// A pinned screenshot's menu asked for its image to be copied or saved.
+    PinAction {
+        action: PinAction,
+        frame: Frame,
     },
     SettingsApply {
         session_id: u64,
@@ -762,8 +776,11 @@ impl RustshotApp {
         });
     }
 
-    fn save_as(&mut self, frame: Frame) {
-        self.set_overlay_visible(false);
+    fn save_as(&mut self, frame: Frame, origin: SaveOrigin) {
+        let from_editor = matches!(origin, SaveOrigin::Editor);
+        if from_editor {
+            self.set_overlay_visible(false);
+        }
         let default_options = EncodeOptions::from(&self.config);
         let extension = default_options.format.extension();
         let file_name = format!("{}.{}", screenshot_stem(), extension);
@@ -782,7 +799,9 @@ impl RustshotApp {
         let selected = dialog.save_file();
 
         let Some(selected) = selected else {
-            self.set_overlay_visible(true);
+            if from_editor {
+                self.set_overlay_visible(true);
+            }
             return;
         };
         let selected_format = output_format_from_path(&selected).unwrap_or(default_options.format);
@@ -808,16 +827,12 @@ impl RustshotApp {
                 .show()
                 != MessageDialogResult::Yes
         {
-            self.set_overlay_visible(true);
+            if from_editor {
+                self.set_overlay_visible(true);
+            }
             return;
         }
-        self.spawn_save_with_options(
-            frame,
-            destination,
-            SaveOrigin::Editor,
-            replace_existing,
-            options,
-        );
+        self.spawn_save_with_options(frame, destination, origin, replace_existing, options);
     }
 
     fn finish_overlay(&mut self, outcome: OverlayOutcome) {
@@ -834,7 +849,7 @@ impl RustshotApp {
             }
             OverlayOutcome::Save(frame) => {
                 self.remember_region(&frame);
-                self.save_as(frame);
+                self.save_as(frame, SaveOrigin::Editor);
             }
             OverlayOutcome::Copy(frame) => {
                 self.remember_region(&frame);
@@ -856,11 +871,45 @@ impl RustshotApp {
                 self.set_overlay_visible(false);
                 self.spawn_print(frame);
             }
+            OverlayOutcome::Pin(frame) => {
+                self.remember_region(&frame);
+                match pin_frame(&frame, self.pin_host()) {
+                    Ok(_) => {
+                        self.remember_overlay_preferences();
+                        self.overlay = None;
+                        self.busy = false;
+                    }
+                    Err(error) => show_error("Could not pin screenshot", &format!("{error:#}")),
+                }
+            }
             OverlayOutcome::Error(error) => {
                 self.overlay = None;
                 self.busy = false;
                 show_error("Region editor failed", &error);
             }
+        }
+    }
+
+    /// What the pinned screenshots call back into. Pins outlive the editor, so this holds
+    /// only a proxy and no app state.
+    fn pin_host(&self) -> Rc<PinHost> {
+        let proxy = self.proxy.clone();
+        Rc::new(PinHost {
+            on_action: Box::new(move |action, frame| {
+                let _ = proxy.send_event(AppEvent::PinAction { action, frame });
+            }),
+            prepare_menu: Box::new(apply_menu_theme),
+        })
+    }
+
+    fn handle_pin_action(&mut self, action: PinAction, frame: Frame) {
+        match action {
+            PinAction::Copy => {
+                if let Err(error) = copy_to_clipboard(&frame, self.copy_options()) {
+                    show_error("Could not copy screenshot", &error.to_string());
+                }
+            }
+            PinAction::Save => self.save_as(frame, SaveOrigin::Pin),
         }
     }
 
@@ -1195,7 +1244,10 @@ impl ApplicationHandler<AppEvent> for RustshotApp {
                     show_error("Could not save screenshot", &error);
                     self.set_overlay_visible(true);
                 }
+                (SaveOrigin::Pin, Ok(_)) => {}
+                (SaveOrigin::Pin, Err(error)) => show_error("Could not save screenshot", &error),
             },
+            AppEvent::PinAction { action, frame } => self.handle_pin_action(action, frame),
             AppEvent::PrintFinished { result } => match result {
                 Ok(PrintOutcome::Printed) => {
                     self.remember_overlay_preferences();

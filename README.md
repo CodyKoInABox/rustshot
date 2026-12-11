@@ -56,6 +56,7 @@ See the [changelog](CHANGELOG.md) for details.
 - Secure redaction, pixelation, crop, object editing, and undo/redo.
 - Lossless clipboard export (PNG plus a classic bitmap, so it pastes into any app), PNG/JPEG saving,
   and native printing. *(Clipboard formats improved since v1.0.0; see the next release.)*
+- **Pin to screen:** keep a capture, annotations included, floating above your windows (see below).
 - Optional automatic copy and automatic save after region selection.
 - Configurable global shortcuts and remembered editor preferences.
 - Native Windows interface with no browser or webview runtime.
@@ -111,9 +112,28 @@ After selecting a region, annotations remain editable until export.
 | `Y` / `Ctrl+Y` / `Ctrl+Shift+Z` | Redo |
 | `X` | Clear annotations |
 | `S`, `C`, `O` (or `Ctrl+S`, `Ctrl+C`, `Ctrl+P`) | Save As, copy, print |
+| `F` | Pin the image to the screen (also the last toolbar button) |
 | Arrow keys | Nudge the selected object by 1 px (10 px with `Shift`); with the crop tool, or with Select and nothing selected, move the captured region |
 | `Enter` | Copy |
 | `Escape` | Step back: close a popup or discard the text being typed, then cancel a drag, then deselect the selected object, and only then cancel the capture |
+
+### Pinned screenshots
+
+`F` (or the pin button, the last one on the toolbar) turns the image, annotations included, into a
+borderless window that stays on top of other windows at the place where it was captured, and
+closes the editor. Pin as many as you like; they stay until you close them.
+
+| Action | What it does |
+|---|---|
+| Drag | Move the pin |
+| Mouse wheel | Zoom in or out around the pointer (10% to 800%, stops at 100%) |
+| `Ctrl` + wheel | Change the opacity |
+| Double-click, or `Esc` | Close the pin |
+| Right-click | Copy, Save As, Zoom 100%, Opacity, Close |
+| `Ctrl+C`, `Ctrl+S`, `0` or `1`, `+` / `-` | The same from the keyboard, once the pin has focus (click it first) |
+
+A pin holds one copy of the image in memory (a 1920x1080 image is 7.9 MiB) and does nothing while
+it sits there: no timer, no thread, no repaint. Copy and Save As use the original image, not the zoomed one.
 
 Secure redaction is flattened into opaque black pixels in the exported image. Pixelation is also
 applied directly to exported pixels rather than stored as a removable overlay.
