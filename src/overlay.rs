@@ -417,29 +417,15 @@ impl Overlay {
     }
 
     fn handle_key(&mut self, key: &Key, text: Option<&str>) -> OverlayOutcome {
+        if matches!(key, Key::Named(NamedKey::Escape)) {
+            return self.handle_escape();
+        }
         if self
             .editor
             .as_ref()
             .is_some_and(|editor| editor.text_draft.is_some())
         {
             return self.handle_text_key(key, text);
-        }
-        if matches!(key, Key::Named(NamedKey::Escape)) {
-            if self.popup_open() {
-                self.close_popup();
-                return OverlayOutcome::None;
-            }
-            if let Some(editor) = &mut self.editor {
-                match editor.cancel_active_interaction() {
-                    Ok(true) => {
-                        self.window.request_redraw();
-                        return OverlayOutcome::None;
-                    }
-                    Ok(false) => {}
-                    Err(error) => return OverlayOutcome::Error(error.to_string()),
-                }
-            }
-            return OverlayOutcome::Cancel;
         }
 
         if self.editor.is_none() {
@@ -538,13 +524,25 @@ impl Overlay {
         OverlayOutcome::None
     }
 
+    /// Esc backs out one level at a time: popup or text draft, then an active
+    /// drag, then the selected object, and only then the whole capture.
+    fn handle_escape(&mut self) -> OverlayOutcome {
+        let Some(editor) = &mut self.editor else {
+            return OverlayOutcome::Cancel;
+        };
+        match editor.escape() {
+            Ok(EscapeStep::Quit) => OverlayOutcome::Cancel,
+            Ok(_) => {
+                self.hovered_item = None;
+                self.window.request_redraw();
+                OverlayOutcome::None
+            }
+            Err(error) => OverlayOutcome::Error(error.to_string()),
+        }
+    }
+
     fn handle_text_key(&mut self, key: &Key, text: Option<&str>) -> OverlayOutcome {
         let editor = self.editor.as_mut().expect("text input requires an editor");
-        if matches!(key, Key::Named(NamedKey::Escape)) {
-            editor.text_draft = None;
-            self.window.request_redraw();
-            return OverlayOutcome::None;
-        }
         if matches!(key, Key::Named(NamedKey::Enter)) {
             if self.modifiers.shift_key() {
                 editor
@@ -963,7 +961,14 @@ impl Overlay {
                 self.hovered_button,
             );
             let scale = self.window.scale_factor();
-            draw_shortcut_hints(&mut buffer, width, height, scale, layout.background());
+            draw_shortcut_hints(
+                &mut buffer,
+                width,
+                height,
+                scale,
+                layout.background(),
+                shortcut_hints(editor),
+            );
             if let Some(popup) = editor.popup_layout(width, height, scale) {
                 draw_popup(&mut buffer, width, height, editor, popup, self.hovered_item);
             }
@@ -1040,11 +1045,29 @@ impl Editor {
         let kind = self.popup?;
         Some(PopupLayout::new(
             kind,
+            self.selection,
             self.toolbar_layout(width, height, scale),
             width,
             height,
             scale,
         ))
+    }
+
+    /// Performs the innermost thing Esc can undo; see [EscapeStep].
+    fn escape(&mut self) -> Result<EscapeStep> {
+        if self.text_draft.take().is_some() {
+            return Ok(EscapeStep::DiscardedDraft);
+        }
+        if self.popup.take().is_some() {
+            return Ok(EscapeStep::ClosedPopup);
+        }
+        if self.cancel_active_interaction()? {
+            return Ok(EscapeStep::CancelledInteraction);
+        }
+        if self.selected.take().is_some() {
+            return Ok(EscapeStep::Deselected);
+        }
+        Ok(EscapeStep::Quit)
     }
 
     fn toggle_popup(&mut self, kind: PopupKind) {
@@ -2071,6 +2094,17 @@ impl ToolbarLayout {
     }
 }
 
+/// What a press of Esc did, innermost level first.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EscapeStep {
+    DiscardedDraft,
+    ClosedPopup,
+    CancelledInteraction,
+    Deselected,
+    /// Nothing was left to back out of: cancel the capture.
+    Quit,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PopupKind {
     Color,
@@ -2111,10 +2145,11 @@ struct PopupLayout {
 type PixelBox = (i32, i32, i32, i32);
 
 impl PopupLayout {
-    /// Anchors the popup under its toolbar button, on the side of the toolbar
-    /// with room: below it first, above it otherwise.
+    /// Anchors the popup at its toolbar button, on the side of the toolbar
+    /// away from the selection when there is room, so the selection stays visible.
     fn new(
         kind: PopupKind,
+        selection: PixelRect,
         toolbar: ToolbarLayout,
         screen_width: u32,
         screen_height: u32,
@@ -2149,10 +2184,16 @@ impl PopupLayout {
         let (_, toolbar_y, _, toolbar_height) = toolbar.background();
         let spacing = scaled_ui_size(6, scale);
         let below = toolbar_y + toolbar_height + spacing;
-        let y = if below + height <= screen_height {
-            below
-        } else {
-            (toolbar_y - spacing - height).max(0)
+        let above = toolbar_y - spacing - height;
+        let toolbar_under_selection = toolbar_y >= selection.y;
+        let y = match (
+            toolbar_under_selection,
+            below + height <= screen_height,
+            above >= 0,
+        ) {
+            (true, true, _) | (false, true, false) => below,
+            (_, _, true) => above,
+            _ => below.min(screen_height - height).max(0),
         };
         Self {
             kind,
@@ -3192,8 +3233,25 @@ impl<'a> ToolbarIconPainter<'a> {
     }
 }
 
-const SHORTCUT_HINTS: &str =
+const HINTS_DEFAULT: &str =
     "V Select  P Pen  T Text  B Redact  G Crop  K Color  Enter Copy  S Save  Esc Cancel";
+const HINTS_SELECTED: &str =
+    "Delete Remove  Arrows Nudge  K Color  Enter Copy  S Save  Esc Deselect";
+const HINTS_TEXT: &str = "Enter Done  Shift+Enter New line  Esc Discard";
+const HINTS_POPUP: &str = "Click to pick  Esc Close";
+
+/// The hint bar text for what the editor is doing right now.
+fn shortcut_hints(editor: &Editor) -> &'static str {
+    if editor.text_draft.is_some() {
+        HINTS_TEXT
+    } else if editor.popup.is_some() {
+        HINTS_POPUP
+    } else if editor.selected.is_some() {
+        HINTS_SELECTED
+    } else {
+        HINTS_DEFAULT
+    }
+}
 
 /// Where the shortcut hint bar goes: the bottom-left corner, or the top-left
 /// one when the toolbar (or a full-screen selection) would sit under it.
@@ -3230,10 +3288,11 @@ fn draw_shortcut_hints(
     height: u32,
     scale: f64,
     toolbar: (i32, i32, i32, i32),
+    text: &str,
 ) {
     #[allow(clippy::cast_possible_truncation)]
     let size = 13.0 * sanitized_scale(scale) as f32;
-    let text_size = measure_text(SHORTCUT_HINTS, size);
+    let text_size = measure_text(text, size);
     let (x, y, bar_width, bar_height) = hint_bar_rect(
         text_size,
         scale,
@@ -3256,7 +3315,7 @@ fn draw_shortcut_hints(
         width,
         height,
         Point::new((x + padding) as f32, (y + padding) as f32),
-        SHORTCUT_HINTS,
+        text,
         Color::WHITE,
         size,
     );
@@ -3940,6 +3999,9 @@ fn fill_rect(
     let y_end = usize::try_from(y.saturating_add(rect_height).max(0))
         .unwrap_or_default()
         .min(usize::try_from(height).unwrap_or_default());
+    if x_start >= x_end {
+        return;
+    }
     for row in y_start..y_end {
         let start = row * width_usize + x_start;
         let end = row * width_usize + x_end;
@@ -4367,7 +4429,7 @@ mod tests {
         for (scale, screen) in [(1.0, (1280, 800)), (1.5, (1280, 800)), (2.0, (3840, 2160))] {
             let toolbar = ToolbarLayout::for_selection(selection, screen.0, screen.1, scale);
             for kind in [PopupKind::Color, PopupKind::Width] {
-                let layout = PopupLayout::new(kind, toolbar, screen.0, screen.1, scale);
+                let layout = PopupLayout::new(kind, selection, toolbar, screen.0, screen.1, scale);
                 assert!(layout.x >= 0 && layout.y >= 0, "{kind:?} at {scale}");
                 assert!(layout.x + layout.width <= i32::try_from(screen.0).unwrap());
                 assert!(layout.y + layout.height <= i32::try_from(screen.1).unwrap());
@@ -4393,11 +4455,11 @@ mod tests {
             height: 280,
         };
         let toolbar = ToolbarLayout::for_selection(bottom, 1280, 800, 1.0);
-        let layout = PopupLayout::new(PopupKind::Color, toolbar, 1280, 800, 1.0);
+        let layout = PopupLayout::new(PopupKind::Color, bottom, toolbar, 1280, 800, 1.0);
         let (_, toolbar_y, _, _) = toolbar.background();
         assert!(
             layout.y + layout.height <= toolbar_y,
-            "no room below, so above"
+            "the toolbar is above the selection, so the popup goes further up"
         );
         let top = PixelRect {
             y: 20,
@@ -4405,7 +4467,7 @@ mod tests {
             ..bottom
         };
         let toolbar = ToolbarLayout::for_selection(top, 1280, 800, 1.0);
-        let layout = PopupLayout::new(PopupKind::Width, toolbar, 1280, 800, 1.0);
+        let layout = PopupLayout::new(PopupKind::Width, top, toolbar, 1280, 800, 1.0);
         let (_, toolbar_y, _, toolbar_height) = toolbar.background();
         assert!(layout.y >= toolbar_y + toolbar_height);
     }
@@ -4423,9 +4485,33 @@ mod tests {
             800,
             1.0,
         );
-        let layout = PopupLayout::new(PopupKind::Color, toolbar, 1280, 800, 1.0);
+        let layout = PopupLayout::new(
+            PopupKind::Color,
+            PixelRect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            },
+            toolbar,
+            1280,
+            800,
+            1.0,
+        );
         assert_eq!(layout.items().count(), PALETTE.len() + 1);
-        let width = PopupLayout::new(PopupKind::Width, toolbar, 1280, 800, 1.0);
+        let width = PopupLayout::new(
+            PopupKind::Width,
+            PixelRect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            },
+            toolbar,
+            1280,
+            800,
+            1.0,
+        );
         assert_eq!(width.items().count(), STROKE_WIDTHS.len());
         assert!((8..=12).contains(&PALETTE.len()));
     }
@@ -4469,11 +4555,87 @@ mod tests {
             1.0,
         );
         for kind in [PopupKind::Color, PopupKind::Width] {
-            let layout = PopupLayout::new(kind, toolbar, 64, 48, 1.0);
+            let layout = PopupLayout::new(
+                kind,
+                PixelRect {
+                    x: 0,
+                    y: 0,
+                    width: 100,
+                    height: 100,
+                },
+                toolbar,
+                64,
+                48,
+                1.0,
+            );
             let mut buffer = vec![0_u32; 64 * 48];
             draw_popup(&mut buffer, 64, 48, &editor, layout, None);
             assert!(buffer.iter().any(|pixel| *pixel != 0));
         }
+    }
+
+    #[test]
+    fn escape_backs_out_one_level_at_a_time() {
+        let mut editor = test_editor();
+        editor.document.add(
+            Annotation::line(
+                Point::new(0.0, 0.0),
+                Point::new(3.0, 3.0),
+                StrokeStyle::default(),
+            )
+            .expect("line"),
+        );
+        editor.selected = Some(0);
+        editor.popup = Some(PopupKind::Color);
+        editor.text_draft = Some(TextDraft {
+            position: Point::new(1.0, 1.0),
+            callout_anchor: None,
+            text: "typing".to_owned(),
+            color: Color::WHITE,
+            size: 14.0,
+        });
+        editor.gesture = Some(line_gesture(Tool::Line, StrokeStyle::default()));
+
+        let steps: Vec<EscapeStep> = (0..5).map(|_| editor.escape().expect("escape")).collect();
+        assert_eq!(
+            steps,
+            [
+                EscapeStep::DiscardedDraft,
+                EscapeStep::ClosedPopup,
+                EscapeStep::CancelledInteraction,
+                EscapeStep::Deselected,
+                EscapeStep::Quit,
+            ]
+        );
+        assert_eq!(editor.document.len(), 1, "Esc never deletes annotations");
+    }
+
+    #[test]
+    fn hint_bar_text_follows_the_editor_state() {
+        let mut editor = test_editor();
+        assert_eq!(shortcut_hints(&editor), HINTS_DEFAULT);
+        editor.selected = Some(0);
+        assert_eq!(shortcut_hints(&editor), HINTS_SELECTED);
+        editor.popup = Some(PopupKind::Width);
+        assert_eq!(shortcut_hints(&editor), HINTS_POPUP);
+        editor.text_draft = Some(TextDraft {
+            position: Point::new(0.0, 0.0),
+            callout_anchor: None,
+            text: String::new(),
+            color: Color::WHITE,
+            size: 14.0,
+        });
+        assert_eq!(shortcut_hints(&editor), HINTS_TEXT);
+        assert!(HINTS_DEFAULT.ends_with("Esc Cancel") && HINTS_SELECTED.ends_with("Esc Deselect"));
+    }
+
+    #[test]
+    fn fill_rect_ignores_rectangles_entirely_off_screen() {
+        let mut buffer = vec![0_u32; 8 * 8];
+        fill_rect(&mut buffer, 8, 8, 20, 2, 5, 5, 1);
+        fill_rect(&mut buffer, 8, 8, -9, 2, 5, 5, 1);
+        fill_rect(&mut buffer, 8, 8, 2, 20, 5, 5, 1);
+        assert!(buffer.iter().all(|pixel| *pixel == 0));
     }
 
     #[test]
