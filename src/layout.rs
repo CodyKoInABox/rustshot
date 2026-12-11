@@ -15,7 +15,7 @@ pub const GROUP_TOP: i32 = 12;
 /// Padding below the last row of a group box.
 pub const GROUP_BOTTOM: i32 = 7;
 /// Vertical space between rows.
-pub const ROW_GAP: i32 = 4;
+pub const ROW_GAP: i32 = 3;
 /// Horizontal space between neighbouring controls.
 pub const COLUMN_GAP: i32 = 6;
 /// Vertical space between sections.
