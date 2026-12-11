@@ -10,17 +10,21 @@ use rustshot::{
     frame::{Frame, PhysicalPoint},
     platform::windows::{
         capture::{capture_cursor_monitor, capture_virtual_desktop},
-        clipboard::{copy_to_clipboard_with_owner, png_clipboard_format},
+        clipboard::{
+            copy_to_clipboard, drop_effect_clipboard_format, png_clipboard_format,
+            temp_capture_directory, CopyOptions,
+        },
     },
 };
 use windows::Win32::{
     Foundation::HGLOBAL,
     System::{
-        DataExchange::{CloseClipboard, EnumClipboardFormats, GetClipboardData, OpenClipboard},
+        DataExchange::{
+            CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, OpenClipboard,
+        },
         Memory::{GlobalLock, GlobalSize, GlobalUnlock},
-        Ole::{CF_DIB, CF_DIBV5},
+        Ole::{CF_DIB, CF_DIBV5, CF_HDROP},
     },
-    UI::WindowsAndMessaging::GetDesktopWindow,
 };
 
 #[test]
@@ -85,11 +89,8 @@ fn le_i32(bytes: &[u8], offset: usize) -> i32 {
     i32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
 }
 
-#[test]
-#[ignore = "replaces the current Windows clipboard contents"]
-fn clipboard_export_round_trips_dib_png_and_synthesized_dibv5() {
-    let (width, height) = (5_usize, 3_usize);
-    let rgba: Vec<u8> = (0..width * height)
+fn test_frame() -> (Frame, Vec<u8>) {
+    let rgba: Vec<u8> = (0..15_usize)
         .flat_map(|index| {
             let value = u8::try_from(index * 16).unwrap();
             [value, 255 - value, value / 2, 255]
@@ -97,20 +98,39 @@ fn clipboard_export_round_trips_dib_png_and_synthesized_dibv5() {
         .collect();
     let frame = Frame::new(PhysicalPoint::default(), 5, 3, rgba.clone())
         .expect("test frame should be valid");
-    // SAFETY: GetDesktopWindow returns a process-independent, always-valid desktop HWND.
-    let owner = unsafe { GetDesktopWindow() };
+    (frame, rgba)
+}
 
-    copy_to_clipboard_with_owner(&frame, owner).expect("clipboard copy should succeed");
+fn rgb_only(rgba: &[u8]) -> Vec<[u8; 3]> {
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|pixel| [pixel[0], pixel[1], pixel[2]])
+        .collect()
+}
+
+#[test]
+#[ignore = "replaces the current Windows clipboard contents"]
+fn clipboard_export_round_trips_every_format() {
+    let (width, height) = (5_usize, 3_usize);
+    let (frame, rgba) = test_frame();
+    copy_to_clipboard(&frame, CopyOptions { include_file: true })
+        .expect("clipboard copy should succeed");
     let png_format = png_clipboard_format().expect("PNG format should register");
+    let drop_effect_format = drop_effect_clipboard_format().expect("drop effect should register");
 
     // SAFETY: opened and closed on this thread around the reads below.
     unsafe { OpenClipboard(None) }.expect("clipboard should open");
     // SAFETY: the clipboard is open on this thread.
     let first = unsafe { EnumClipboardFormats(0) };
+    // SAFETY: as above.
     let second = unsafe { EnumClipboardFormats(first) };
     let dib = clipboard_bytes(u32::from(CF_DIB.0));
+    // The PNG and file list are delay-rendered by RustShot's clipboard thread.
     let png = clipboard_bytes(png_format);
     let dibv5 = clipboard_bytes(u32::from(CF_DIBV5.0));
+    let hdrop = clipboard_bytes(u32::from(CF_HDROP.0));
+    let drop_effect = clipboard_bytes(drop_effect_format);
     // SAFETY: balances OpenClipboard above.
     unsafe { CloseClipboard() }.expect("clipboard should close");
 
@@ -131,23 +151,56 @@ fn clipboard_export_round_trips_dib_png_and_synthesized_dibv5() {
     let header_size = le_u32(&dibv5, 0) as usize;
     assert_eq!(header_size, 124, "synthesized CF_DIBV5 uses BITMAPV5HEADER");
     assert_eq!((le_i32(&dibv5, 4), le_i32(&dibv5, 8)), (5, 3));
-    let compression = le_u32(&dibv5, 16);
-    let color_table = if compression == 3 && header_size == 40 {
-        12
-    } else {
-        0
-    };
     assert_eq!(
-        bottom_up_bgra_to_rgba(&dibv5[header_size + color_table..], width, height)
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|pixel| [pixel[0], pixel[1], pixel[2]])
-            .collect::<Vec<_>>(),
-        rgba.as_chunks::<4>()
-            .0
-            .iter()
-            .map(|pixel| [pixel[0], pixel[1], pixel[2]])
-            .collect::<Vec<_>>()
+        rgb_only(&bottom_up_bgra_to_rgba(
+            &dibv5[header_size..],
+            width,
+            height
+        )),
+        rgb_only(&rgba)
     );
+
+    assert_eq!(le_u32(&drop_effect, 0), 1, "DROPEFFECT_COPY");
+    assert_eq!(le_u32(&hdrop, 0), 20, "DROPFILES.pFiles");
+    assert_eq!(le_u32(&hdrop, 16), 1, "DROPFILES.fWide");
+    let wide: Vec<u16> = hdrop[20..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|unit| u16::from_le_bytes(*unit))
+        .take_while(|unit| *unit != 0)
+        .collect();
+    let path = std::path::PathBuf::from(String::from_utf16(&wide).unwrap());
+    assert!(
+        path.starts_with(temp_capture_directory()),
+        "{}",
+        path.display()
+    );
+    let file = image::open(&path)
+        .expect("pasted file should be a PNG")
+        .to_rgba8();
+    assert_eq!(file.as_raw(), &rgba);
+}
+
+#[test]
+#[ignore = "replaces the current Windows clipboard contents"]
+fn clipboard_survives_another_app_emptying_it() {
+    let (frame, _) = test_frame();
+    copy_to_clipboard(&frame, CopyOptions::default()).expect("first copy should succeed");
+    // SAFETY: plays another app taking the clipboard, which sends
+    // WM_DESTROYCLIPBOARD to RustShot's owner window.
+    unsafe {
+        OpenClipboard(None).expect("clipboard should open");
+        EmptyClipboard().expect("clipboard should empty");
+        CloseClipboard().expect("clipboard should close");
+    }
+    let (frame, rgba) = test_frame();
+    copy_to_clipboard(&frame, CopyOptions::default()).expect("second copy should succeed");
+    // SAFETY: opened and closed on this thread around the read.
+    unsafe { OpenClipboard(None) }.expect("clipboard should open");
+    let png = clipboard_bytes(png_clipboard_format().unwrap());
+    // SAFETY: balances OpenClipboard above.
+    unsafe { CloseClipboard() }.expect("clipboard should close");
+    let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
+    assert_eq!(decoded.as_raw(), &rgba);
 }
