@@ -30,7 +30,7 @@ jobs:
         with:
           key: perf
       - name: Build release executable and benchmark
-        run: cargo build --release --locked --bin rustshot --example perf_bench
+        run: cargo build --release --locked --bin rustshot --example perf_bench --example mem_stages
       - name: Report size and benchmark results
         shell: pwsh
         run: |
@@ -87,3 +87,20 @@ jobs:
           } finally {
             if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force }
           }
+      - name: Measure memory at each capture stage
+        shell: pwsh
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          # Starts the tray app and drives three region captures with posted window messages
+          # (the hotkey, a mouse drag, then WM_CLOSE), logging private bytes after each stage.
+          # It needs an interactive desktop; if the overlay never opens the table says so.
+          $rows = ./target/release/examples/mem_stages.exe ./target/release/rustshot.exe 3
+          $lines = @(
+            '',
+            '### Memory by capture stage (4K-class screens hold 2 full-size buffers while the overlay is open)',
+            ''
+          ) + $rows
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          $lines
+          Get-CimInstance Win32_VideoController | ForEach-Object { "display: $($_.CurrentHorizontalResolution)x$($_.CurrentVerticalResolution)" }
