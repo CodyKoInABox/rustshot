@@ -25,6 +25,11 @@ internal Rust library crate.
   It follows the dark theme for its menu and works at any DPI, per monitor. It adds about 25 KiB
   to the executable (1.3%).
 
+### Fixed
+- **Editor hint bar on small screens.** In Brazilian Portuguese at 1024 px wide and 144 DPI (under Wine), the
+  shortcut hint bar ran past the right edge of the screen and cut off "Esc Cancelar". When the bar
+  doesn't fit, it now leaves out its lowest-priority items, whole items only, starting with Color.
+
 ### Performance
 - **Faster repaints of zoomed pins.** Once the wheel rests, a zoomed pin keeps the smoothed image it
   drew, so later repaints (for example when a window that covered the pin moves away) just copy it

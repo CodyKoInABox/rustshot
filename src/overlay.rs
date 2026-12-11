@@ -2,7 +2,7 @@
 
 mod paint;
 
-use std::{mem::size_of, num::NonZeroU32, rc::Rc};
+use std::{borrow::Cow, mem::size_of, num::NonZeroU32, rc::Rc};
 
 use anyhow::{Context as _, Result};
 use paint::Clip;
@@ -1264,7 +1264,7 @@ fn paint_editor(buffer: &mut [u32], width: u32, height: u32, view: &EditorView<'
         height,
         scale,
         layout.background(),
-        shortcut_hints(editor),
+        hint_message(editor),
     );
     if let Some(popup) = editor.popup_layout(width, height, scale) {
         draw_popup(buffer, width, height, editor, popup, view.hovered_item);
@@ -3633,11 +3633,6 @@ fn hint_message(editor: &Editor) -> Msg {
     }
 }
 
-/// The hint bar text for what the editor is doing right now.
-fn shortcut_hints(editor: &Editor) -> &'static str {
-    tr(hint_message(editor))
-}
-
 /// Where the shortcut hint bar goes: the bottom-left corner, or the top-left
 /// one when the toolbar (or a full-screen selection) would sit under it.
 /// Returns the bar's x, y, width and height.
@@ -3667,16 +3662,62 @@ fn hint_bar_rect(
     }
 }
 
+/// Items of the default hint bar, by position, from the least to the most useful to keep.
+/// Color, the tools and Save go before Pin, Copy and Cancel.
+const HINT_DROP_ORDER: [usize; 8] = [5, 4, 1, 2, 3, 0, 7, 8];
+
+/// The default hint bar text with as few of its lowest-priority items dropped as needed for
+/// the bar to fit in the screen width. Items are separated by two spaces. The full text is
+/// returned unchanged when it fits.
+fn fitted_hints(text: &'static str, size: f32, scale: f64, screen_width: i32) -> Cow<'static, str> {
+    let margin = scaled_ui_size(10, scale);
+    let padding = scaled_ui_size(5, scale);
+    let fits = |candidate: &str| {
+        let text_width = i32::try_from(measure_text(candidate, size).0).unwrap_or(i32::MAX / 4);
+        margin - padding + text_width + padding * 2 <= screen_width
+    };
+    if fits(text) {
+        return Cow::Borrowed(text);
+    }
+    let items: Vec<&str> = text.split("  ").collect();
+    let mut dropped = vec![false; items.len()];
+    let mut candidate = text.to_owned();
+    for index in HINT_DROP_ORDER {
+        if index >= items.len() {
+            continue;
+        }
+        dropped[index] = true;
+        candidate = items
+            .iter()
+            .enumerate()
+            .filter(|(position, _)| !dropped[*position])
+            .map(|(_, item)| *item)
+            .collect::<Vec<_>>()
+            .join("  ");
+        if fits(&candidate) {
+            break;
+        }
+    }
+    Cow::Owned(candidate)
+}
+
 fn draw_shortcut_hints(
     buffer: &mut [u32],
     width: u32,
     height: u32,
     scale: f64,
     toolbar: (i32, i32, i32, i32),
-    text: &str,
+    message: Msg,
 ) {
     #[allow(clippy::cast_possible_truncation)]
     let size = 13.0 * sanitized_scale(scale) as f32;
+    let full = tr(message);
+    let fitted = if message == Msg::HintsDefault {
+        fitted_hints(full, size, scale, i32::try_from(width).unwrap_or(i32::MAX))
+    } else {
+        Cow::Borrowed(full)
+    };
+    let text: &str = &fitted;
     let text_size = measure_text(text, size);
     let (x, y, bar_width, bar_height) = hint_bar_rect(
         text_size,
@@ -4853,6 +4894,61 @@ mod tests {
             ..rect
         };
         assert_eq!(dimension_text(&mut storage, small), "460x280");
+    }
+
+    fn items_of(text: &str) -> Vec<&str> {
+        text.split("  ").collect()
+    }
+
+    #[test]
+    fn default_hint_bar_fits_small_screens_in_both_languages() {
+        use rustshot::i18n::{text_in, Language};
+        for language in [Language::English, Language::PortugueseBrazil] {
+            let full = text_in(language, Msg::HintsDefault);
+            assert_eq!(full.split("  ").count(), 10, "drop order assumes ten items");
+            for screen_width in [1024, 1280] {
+                for scale in [1.0, 1.5] {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let size = 13.0 * scale as f32;
+                    let shown = fitted_hints(full, size, scale, screen_width);
+                    let margin = scaled_ui_size(10, scale);
+                    let padding = scaled_ui_size(5, scale);
+                    let right = margin - padding
+                        + i32::try_from(measure_text(&shown, size).0).unwrap()
+                        + padding * 2;
+                    assert!(
+                        right <= screen_width,
+                        "{language:?} at {screen_width} px, scale {scale}: {shown:?} ends at {right}"
+                    );
+                    // Whole items only, in their original order.
+                    let items: Vec<&str> = full.split("  ").collect();
+                    let mut rest = items.iter();
+                    assert!(shown
+                        .split("  ")
+                        .all(|item| rest.any(|known| *known == item)));
+                    assert!(shown.ends_with(items[9]), "Cancel stays: {shown:?}");
+                }
+            }
+            // Narrow enough that items must go: whole items only, lowest priority first.
+            #[allow(clippy::cast_possible_truncation)]
+            let size = 13.0 * 1.5_f64 as f32;
+            let shown = fitted_hints(full, size, 1.5, 700);
+            let right = scaled_ui_size(10, 1.5) - scaled_ui_size(5, 1.5)
+                + i32::try_from(measure_text(&shown, size).0).unwrap()
+                + scaled_ui_size(5, 1.5) * 2;
+            assert!(
+                right <= 700,
+                "{language:?} at 700 px: {shown:?} ends at {right}"
+            );
+            assert!(
+                shown != full && !shown.contains(items_of(full)[5]),
+                "{shown:?}"
+            );
+            assert!(
+                shown.ends_with(items_of(full)[9]),
+                "Cancel stays: {shown:?}"
+            );
+        }
     }
 
     #[test]
