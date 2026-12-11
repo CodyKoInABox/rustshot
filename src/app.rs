@@ -14,8 +14,10 @@ use rustshot::{
     config::{config_path, Config, ConfigError, MonitorScope, TrayLeftClick},
     encode::{encode_and_save_atomic, encode_and_save_replace_atomic, EncodeOptions, OutputFormat},
     frame::Frame,
+    menu_icons::MenuIcon,
     platform::windows::{
         autostart,
+        balloon::{self, BalloonKind},
         capture::{
             capture_monitor_at_with_cursor, capture_virtual_desktop_with_cursor,
             current_cursor_position,
@@ -26,7 +28,7 @@ use rustshot::{
     },
 };
 use tray_icon::{
-    menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem},
+    menu::{CheckMenuItem, Icon as MenuBitmap, IconMenuItem, Menu, MenuEvent, PredefinedMenuItem},
     Icon, MouseButton as TrayMouseButton, MouseButtonState, TrayIcon, TrayIconBuilder,
     TrayIconEvent,
 };
@@ -40,7 +42,7 @@ use winit::{
 use crate::{
     diagnostics,
     overlay::{EditorPreferences, Overlay, OverlayOutcome},
-    settings::{run_settings_dialog, SettingsResponder, SettingsWindowHandle},
+    settings::{run_settings_dialog, ApplyError, SettingsResponder, SettingsWindowHandle},
 };
 
 const MENU_CAPTURE_REGION: &str = "capture-region";
@@ -67,13 +69,13 @@ static MENU_ON_LEFT_CLICK: AtomicBool = AtomicBool::new(false);
 
 /// Menu items whose text or state changes after the tray icon is created.
 struct TrayMenuItems {
-    region: MenuItem,
-    fullscreen: MenuItem,
-    settings: MenuItem,
+    region: IconMenuItem,
+    fullscreen: IconMenuItem,
+    settings: IconMenuItem,
     auto_copy: CheckMenuItem,
     auto_save: CheckMenuItem,
     startup: CheckMenuItem,
-    quit: MenuItem,
+    quit: IconMenuItem,
 }
 
 thread_local! {
@@ -363,18 +365,78 @@ impl RustshotApp {
         }
         if self.hotkeys.is_none() {
             match RegisteredHotkeys::new(&self.config) {
-                Ok(hotkeys) => self.hotkeys = Some(hotkeys),
-                Err(error) => show_error(
-                    "Could not register shortcuts",
-                    &format!(
-                        "{error}\n\nOpen Settings from the RustShot tray menu and choose different shortcuts."
-                    ),
-                ),
+                Ok(hotkeys) => {
+                    self.hotkeys = Some(hotkeys);
+                    self.show_first_run_tip();
+                }
+                Err(error) => self.report_shortcut_failure(&error.to_string()),
             }
         }
         if self.open_settings_on_start {
             self.open_settings_on_start = false;
             self.open_settings_window();
+        }
+    }
+
+    /// The hidden window that owns the tray icon, for balloon notifications.
+    fn tray_window(&self) -> Option<isize> {
+        self.tray.as_ref().map(|tray| tray.window_handle() as isize)
+    }
+
+    /// Tells the user once, with a tray balloon, that RustShot is running and
+    /// which shortcuts to use. The flag is saved so it never repeats.
+    fn show_first_run_tip(&mut self) {
+        if self.config.first_run_tip_shown {
+            return;
+        }
+        let Some(window) = self.tray_window() else {
+            return;
+        };
+        let text = format!(
+            "Press {} to capture a region, or {} for the full screen.",
+            self.config.region_shortcut.display_label(),
+            self.config.fullscreen_shortcut.display_label()
+        );
+        if !balloon::show(window, "RustShot is running", &text, BalloonKind::Info) {
+            return;
+        }
+        let mut updated = self.config.clone();
+        updated.first_run_tip_shown = true;
+        // While the stored file is unreadable it is not ours to overwrite; the
+        // tip then stays shown only for this run.
+        if !self.config_recovery {
+            if let Err(error) = self.persist_settings(&updated) {
+                diagnostics::record_error(
+                    "Could not remember the first-run tip",
+                    &format!("{error:#}"),
+                );
+            }
+        }
+        self.config = updated;
+    }
+
+    /// Explains a failed shortcut registration without a modal dialog when a
+    /// tray balloon is possible.
+    fn report_shortcut_failure(&self, detail: &str) {
+        diagnostics::record_error("Could not register shortcuts", detail);
+        let text = format!(
+            "Another app may already use {} or {}. Open Settings from the tray menu and choose different shortcuts.",
+            self.config.region_shortcut.display_label(),
+            self.config.fullscreen_shortcut.display_label()
+        );
+        let shown = self.tray_window().is_some_and(|window| {
+            balloon::show(
+                window,
+                "RustShot could not register its shortcuts",
+                &text,
+                BalloonKind::Warning,
+            )
+        });
+        if !shown {
+            show_error(
+                "Could not register shortcuts",
+                &format!("{detail}\n\n{text}"),
+            );
         }
     }
 
@@ -768,6 +830,10 @@ impl RustshotApp {
             return;
         }
 
+        // Registered shortcuts would swallow the keys pressed in the shortcut
+        // fields, so none can be typed again. Captures are ignored while
+        // Settings is open anyway; the shortcuts return when it closes.
+        self.hotkeys = None;
         let window_handle = SettingsWindowHandle::new();
         let session_id = self.next_settings_session_id;
         self.next_settings_session_id = self.next_settings_session_id.wrapping_add(1);
@@ -789,9 +855,9 @@ impl RustshotApp {
                             responder,
                         }) {
                             if let AppEvent::SettingsApply { responder, .. } = error.0 {
-                                responder.finish(Err(
+                                responder.finish(Err(ApplyError::Failed(
                                     "RustShot's event loop is no longer available".to_owned(),
-                                ));
+                                )));
                             }
                         }
                     })
@@ -881,6 +947,31 @@ impl SettingsCommitBackend for RustshotApp {
     }
 }
 
+/// Marks a settings failure caused by Windows refusing the new shortcuts, so
+/// the dialog can explain it next to the shortcut fields instead of in a popup.
+#[derive(Debug)]
+struct ShortcutsRejected;
+
+impl std::fmt::Display for ShortcutsRejected {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(
+            "could not activate the new shortcuts; the previous shortcut state was restored",
+        )
+    }
+}
+
+/// The shortcut Windows reported as already taken, if the error says so.
+fn rejected_shortcut(error: &anyhow::Error) -> Option<rustshot::config::Shortcut> {
+    error
+        .chain()
+        .find_map(|cause| match cause.downcast_ref::<global_hotkey::Error>() {
+            Some(global_hotkey::Error::AlreadyRegistered(hotkey)) => {
+                Some(rustshot::config::Shortcut::from(*hotkey))
+            }
+            _ => None,
+        })
+}
+
 fn commit_settings(
     backend: &mut impl SettingsCommitBackend,
     previous_config: &Config,
@@ -891,9 +982,7 @@ fn commit_settings(
 
     if let Err(apply_error) = backend.activate_shortcuts(&new_config) {
         return match backend.restore_shortcuts(previous_config, previous_shortcuts_registered) {
-            Ok(()) => Err(apply_error).context(
-                "could not activate the new shortcuts; the previous shortcut state was restored",
-            ),
+            Ok(()) => Err(apply_error).context(ShortcutsRejected),
             Err(rollback_error) => Err(anyhow::anyhow!(
                 "could not activate the new shortcuts ({apply_error}); restoring the previous shortcut state also failed ({rollback_error})"
             )),
@@ -983,9 +1072,14 @@ impl ApplicationHandler<AppEvent> for RustshotApp {
                     .as_ref()
                     .is_some_and(|session| session.id == session_id)
                 {
-                    let result = self
-                        .apply_settings(config)
-                        .map_err(|error| format!("{error:#}"));
+                    let result = self.apply_settings(config).map_err(|error| {
+                        if error.downcast_ref::<ShortcutsRejected>().is_some() {
+                            diagnostics::record_error("Shortcuts rejected", &format!("{error:#}"));
+                            ApplyError::ShortcutsRejected(rejected_shortcut(&error))
+                        } else {
+                            ApplyError::Failed(format!("{error:#}"))
+                        }
+                    });
                     if result.is_ok() {
                         self.sync_tray();
                     }
@@ -999,6 +1093,12 @@ impl ApplicationHandler<AppEvent> for RustshotApp {
                     .is_some_and(|session| session.id == session_id)
                 {
                     self.settings_window = None;
+                    if self.hotkeys.is_none() {
+                        match RegisteredHotkeys::new(&self.config) {
+                            Ok(hotkeys) => self.hotkeys = Some(hotkeys),
+                            Err(error) => self.report_shortcut_failure(&error.to_string()),
+                        }
+                    }
                     if let Err(error) = result {
                         show_error("Settings window failed", &error);
                     }
@@ -1110,21 +1210,34 @@ impl RegisteredHotkeys {
 
 fn build_tray_icon(config: &Config) -> Result<TrayIcon> {
     let menu = Menu::new();
-    let region = MenuItem::with_id(
+    let region = IconMenuItem::with_id(
         MENU_CAPTURE_REGION,
         menu_label("Capture &region", &config.region_shortcut),
         true,
+        menu_icon(MenuIcon::Region),
         None,
     );
-    let fullscreen = MenuItem::with_id(
+    let fullscreen = IconMenuItem::with_id(
         MENU_CAPTURE_FULLSCREEN,
         menu_label("Capture &full screen", &config.fullscreen_shortcut),
         true,
+        menu_icon(MenuIcon::FullScreen),
         None,
     );
-    let screenshots =
-        MenuItem::with_id(MENU_OPEN_SCREENSHOTS, "&Open screenshot folder", true, None);
-    let settings = MenuItem::with_id(MENU_OPEN_SETTINGS, "&Settings...", true, None);
+    let screenshots = IconMenuItem::with_id(
+        MENU_OPEN_SCREENSHOTS,
+        "&Open screenshot folder",
+        true,
+        menu_icon(MenuIcon::Folder),
+        None,
+    );
+    let settings = IconMenuItem::with_id(
+        MENU_OPEN_SETTINGS,
+        "&Settings...",
+        true,
+        menu_icon(MenuIcon::Settings),
+        None,
+    );
     let auto_copy = CheckMenuItem::with_id(
         MENU_AUTO_COPY,
         "Auto-&copy selected region",
@@ -1146,8 +1259,20 @@ fn build_tray_icon(config: &Config) -> Result<TrayIcon> {
         launch_at_startup_enabled(),
         None,
     );
-    let diagnostics = MenuItem::with_id(MENU_DIAGNOSTICS, "Create &diagnostic report", true, None);
-    let quit = MenuItem::with_id(MENU_QUIT, "&Quit RustShot", true, None);
+    let diagnostics = IconMenuItem::with_id(
+        MENU_DIAGNOSTICS,
+        "Create &diagnostic report",
+        true,
+        menu_icon(MenuIcon::Report),
+        None,
+    );
+    let quit = IconMenuItem::with_id(
+        MENU_QUIT,
+        "&Quit RustShot",
+        true,
+        menu_icon(MenuIcon::Quit),
+        None,
+    );
     menu.append_items(&[
         &region,
         &fullscreen,
@@ -1184,6 +1309,12 @@ fn build_tray_icon(config: &Config) -> Result<TrayIcon> {
         .with_icon(rustshot_icon()?)
         .build()
         .context("Windows rejected the RustShot tray icon")
+}
+
+/// The 16x16 bitmap for a menu entry. A failure only means no icon is shown.
+fn menu_icon(icon: MenuIcon) -> Option<MenuBitmap> {
+    let size = rustshot::menu_icons::SIZE as u32;
+    MenuBitmap::from_rgba(icon.rgba(), size, size).ok()
 }
 
 fn rustshot_icon() -> Result<Icon> {

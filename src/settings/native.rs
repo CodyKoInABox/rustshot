@@ -13,17 +13,24 @@ use windows::{
         Foundation::{HINSTANCE, HWND, LPARAM, POINT, RECT, SIZE, WPARAM},
         Graphics::Gdi::{
             DeleteObject, GetDC, GetMonitorInfoW, GetStockObject, GetTextExtentPoint32W,
-            GetTextMetricsW, MonitorFromPoint, ReleaseDC, SelectObject, DEFAULT_GUI_FONT, HFONT,
-            HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, TEXTMETRICW,
+            GetTextMetricsW, MonitorFromPoint, MonitorFromWindow, ReleaseDC, SelectObject,
+            DEFAULT_GUI_FONT, HFONT, HGDIOBJ, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+            TEXTMETRICW,
         },
         System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
         UI::{
-            HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, SystemParametersInfoForDpi},
+            Controls::SetScrollInfo,
+            HiDpi::{
+                AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi,
+                SystemParametersInfoForDpi,
+            },
             WindowsAndMessaging::{
-                CreateWindowExW, GetCursorPos, GetWindowLongPtrW, MoveWindow, SendMessageW,
-                SetWindowPos, GWL_EXSTYLE, GWL_STYLE, HMENU, NONCLIENTMETRICSW,
-                SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE, SWP_NOZORDER, WINDOW_EX_STYLE,
-                WINDOW_STYLE, WM_SETFONT,
+                CreateWindowExW, GetClientRect, GetCursorPos, GetScrollInfo, GetWindowLongPtrW,
+                MoveWindow, ScrollWindowEx, SendMessageW, SetWindowLongPtrW, SetWindowPos,
+                GWL_EXSTYLE, GWL_STYLE, HMENU, NONCLIENTMETRICSW, SB_VERT, SCROLLINFO, SIF_PAGE,
+                SIF_POS, SIF_RANGE, SIF_TRACKPOS, SM_CXVSCROLL, SPI_GETNONCLIENTMETRICS,
+                SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SW_ERASE, SW_INVALIDATE,
+                SW_SCROLLCHILDREN, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT,
             },
         },
     },
@@ -43,6 +50,7 @@ const DS_MODALFRAME: u32 = 0x80;
 const BS_PUSHBUTTON: u32 = 0x0;
 const BS_DEFPUSHBUTTON: u32 = 0x1;
 const BS_AUTOCHECKBOX: u32 = 0x3;
+const BS_NOTIFY: u32 = 0x4000;
 const BS_GROUPBOX: u32 = 0x7;
 const ES_AUTOHSCROLL: u32 = 0x80;
 const ES_READONLY: u32 = 0x800;
@@ -50,6 +58,14 @@ const ES_NUMBER: u32 = 0x2000;
 const CBS_DROPDOWNLIST: u32 = 0x3;
 const SS_NOPREFIX: u32 = 0x80;
 const CB_SETITEMHEIGHT: u32 = 0x0153;
+const SB_LINEUP: u32 = 0;
+const SB_LINEDOWN: u32 = 1;
+const SB_PAGEUP: u32 = 2;
+const SB_PAGEDOWN: u32 = 3;
+const SB_THUMBPOSITION: u32 = 4;
+const SB_THUMBTRACK: u32 = 5;
+const SB_TOP: u32 = 6;
+const SB_BOTTOM: u32 = 7;
 
 /// Height of the drop-down list of a combo box, in dialog units.
 const COMBO_LIST_HEIGHT: i32 = 90;
@@ -104,6 +120,12 @@ pub struct DialogFrame {
     layout: Layout,
     controls: Vec<HWND>,
     font: Option<HFONT>,
+    units: Option<Units>,
+    /// Total layout height and visible client height in pixels. The dialog
+    /// scrolls vertically only when the first is larger than the second.
+    content_px: i32,
+    page_px: i32,
+    scroll_y: i32,
 }
 
 impl DialogFrame {
@@ -113,6 +135,10 @@ impl DialogFrame {
             layout: layout::compute(spec),
             controls: Vec::new(),
             font: None,
+            units: None,
+            content_px: 0,
+            page_px: 0,
+            scroll_y: 0,
         }
     }
 
@@ -168,21 +194,21 @@ impl DialogFrame {
                         Kind::Check => (
                             "BUTTON",
                             cell.text,
-                            base | WS_TABSTOP | BS_AUTOCHECKBOX,
+                            base | WS_TABSTOP | BS_AUTOCHECKBOX | BS_NOTIFY,
                             0,
                             cell.id,
                         ),
                         Kind::Button => (
                             "BUTTON",
                             cell.text,
-                            base | WS_TABSTOP | BS_PUSHBUTTON,
+                            base | WS_TABSTOP | BS_PUSHBUTTON | BS_NOTIFY,
                             0,
                             cell.id,
                         ),
                         Kind::DefaultButton => (
                             "BUTTON",
                             cell.text,
-                            base | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                            base | WS_TABSTOP | BS_DEFPUSHBUTTON | BS_NOTIFY,
                             0,
                             cell.id,
                         ),
@@ -269,6 +295,113 @@ impl DialogFrame {
         Ok(())
     }
 
+    /// Whether the content is taller than the window, so it scrolls.
+    fn scrollable(&self) -> bool {
+        self.content_px > self.page_px
+    }
+
+    /// Handles a WM_VSCROLL request code from the scroll bar.
+    ///
+    /// # Safety
+    /// `dialog` must be the live dialog window.
+    pub unsafe fn scroll_command(&mut self, dialog: HWND, code: u32) {
+        let Some(units) = self.units else { return };
+        if !self.scrollable() {
+            return;
+        }
+        let line = units.y(14);
+        let target = match code {
+            SB_LINEUP => self.scroll_y - line,
+            SB_LINEDOWN => self.scroll_y + line,
+            SB_PAGEUP => self.scroll_y - self.page_px + line,
+            SB_PAGEDOWN => self.scroll_y + self.page_px - line,
+            SB_THUMBTRACK | SB_THUMBPOSITION => {
+                let mut info = SCROLLINFO {
+                    cbSize: size_of::<SCROLLINFO>() as u32,
+                    fMask: SIF_TRACKPOS,
+                    ..Default::default()
+                };
+                let _ = unsafe { GetScrollInfo(dialog, SB_VERT, &raw mut info) };
+                info.nTrackPos
+            }
+            SB_TOP => 0,
+            SB_BOTTOM => self.content_px,
+            _ => return,
+        };
+        unsafe { self.scroll_to(dialog, target) };
+    }
+
+    /// Scrolls for a mouse wheel notch count (120 per notch, positive = up).
+    ///
+    /// # Safety
+    /// `dialog` must be the live dialog window.
+    pub unsafe fn scroll_wheel(&mut self, dialog: HWND, delta: i16) -> bool {
+        let Some(units) = self.units else {
+            return false;
+        };
+        if !self.scrollable() {
+            return false;
+        }
+        let step = i32::from(delta) * units.y(14) * 3 / 120;
+        unsafe { self.scroll_to(dialog, self.scroll_y - step) };
+        true
+    }
+
+    /// Scrolls just enough to show `control`, for keyboard navigation.
+    ///
+    /// # Safety
+    /// `dialog` must be the live dialog window.
+    pub unsafe fn ensure_visible(&mut self, dialog: HWND, control: HWND) {
+        let Some(units) = self.units else { return };
+        if !self.scrollable() {
+            return;
+        }
+        let Some(index) = self
+            .controls
+            .iter()
+            .position(|candidate| *candidate == control)
+        else {
+            return;
+        };
+        let rect = self.layout.items[index].rect();
+        let margin = units.y(4);
+        let top = units.y(rect.y) - self.scroll_y;
+        let bottom = units.y(rect.bottom()) - self.scroll_y;
+        if top < 0 {
+            unsafe { self.scroll_to(dialog, self.scroll_y + top - margin) };
+        } else if bottom > self.page_px {
+            unsafe { self.scroll_to(dialog, self.scroll_y + bottom - self.page_px + margin) };
+        }
+    }
+
+    unsafe fn scroll_to(&mut self, dialog: HWND, target: i32) {
+        let target = target.clamp(0, (self.content_px - self.page_px).max(0));
+        let delta = self.scroll_y - target;
+        if delta == 0 {
+            return;
+        }
+        self.scroll_y = target;
+        let _ = unsafe {
+            ScrollWindowEx(
+                dialog,
+                0,
+                delta,
+                None,
+                None,
+                None,
+                None,
+                SW_SCROLLCHILDREN | SW_INVALIDATE | SW_ERASE,
+            )
+        };
+        let info = SCROLLINFO {
+            cbSize: size_of::<SCROLLINFO>() as u32,
+            fMask: SIF_POS,
+            nPos: target,
+            ..Default::default()
+        };
+        let _ = unsafe { SetScrollInfo(dialog, SB_VERT, &raw const info, true) };
+    }
+
     /// Releases the font. Call once after the dialog closes.
     pub fn release(&mut self) {
         if let Some(font) = self.font.take() {
@@ -320,50 +453,72 @@ impl DialogFrame {
             let _ = unsafe { DeleteObject(HGDIOBJ(old.0)) };
         }
 
+        self.units = Some(units);
+        let content_w = units.x(self.layout.width);
+        let content_h = units.y(self.layout.height);
+        let work = work_area_of(dialog);
+        let max_w = (work.right - work.left).max(1);
+        let max_h = (work.bottom - work.top).max(1);
+        // SAFETY: reads the live dialog's window styles.
+        let base_style = (unsafe { GetWindowLongPtrW(dialog, GWL_STYLE) } as u32) & !WS_VSCROLL;
+        let ex_style = unsafe { GetWindowLongPtrW(dialog, GWL_EXSTYLE) } as u32;
         let mut frame = RECT {
             left: 0,
             top: 0,
-            right: units.x(self.layout.width),
-            bottom: units.y(self.layout.height),
+            right: content_w,
+            bottom: content_h,
         };
-        // SAFETY: reads the live dialog's window styles.
-        let style = unsafe { GetWindowLongPtrW(dialog, GWL_STYLE) } as u32;
-        let ex_style = unsafe { GetWindowLongPtrW(dialog, GWL_EXSTYLE) } as u32;
         let _ = unsafe {
             AdjustWindowRectExForDpi(
                 &raw mut frame,
-                WINDOW_STYLE(style),
+                WINDOW_STYLE(base_style),
                 false,
                 WINDOW_EX_STYLE(ex_style),
                 dpi,
             )
         };
-        let width = frame.right - frame.left;
-        let height = frame.bottom - frame.top;
-        if let Some((x, y)) = position {
-            let _ = unsafe {
-                SetWindowPos(
-                    dialog,
-                    None,
-                    x,
-                    y,
-                    width,
-                    height,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                )
+        let mut width = frame.right - frame.left;
+        let mut height = frame.bottom - frame.top;
+        // Large text or a small screen: keep the dialog inside the work area
+        // and let the content scroll instead of cutting buttons off.
+        let scrollable = height > max_h;
+        let mut style = base_style;
+        if scrollable {
+            style |= WS_VSCROLL;
+            width += unsafe { GetSystemMetricsForDpi(SM_CXVSCROLL, dpi) };
+            height = max_h;
+        }
+        width = width.min(max_w);
+        unsafe { SetWindowLongPtrW(dialog, GWL_STYLE, style as isize) };
+        let (x, y) = position.unwrap_or((0, 0));
+        let _ = unsafe {
+            SetWindowPos(
+                dialog,
+                None,
+                x,
+                y,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
+        };
+        self.scroll_y = 0;
+        self.content_px = content_h;
+        self.page_px = content_h;
+        if scrollable {
+            let mut client = RECT::default();
+            let _ = unsafe { GetClientRect(dialog, &raw mut client) };
+            self.page_px = client.bottom.max(1);
+            let info = SCROLLINFO {
+                cbSize: size_of::<SCROLLINFO>() as u32,
+                fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+                nMin: 0,
+                nMax: content_h - 1,
+                nPage: self.page_px as u32,
+                nPos: 0,
+                nTrackPos: 0,
             };
-        } else {
-            let _ = unsafe {
-                SetWindowPos(
-                    dialog,
-                    None,
-                    0,
-                    0,
-                    width,
-                    height,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                )
-            };
+            let _ = unsafe { SetScrollInfo(dialog, SB_VERT, &raw const info, true) };
         }
         Ok((width, height))
     }
@@ -375,7 +530,16 @@ fn cursor_work_area() -> RECT {
     // SAFETY: reads the cursor position into a local.
     let _ = unsafe { GetCursorPos(&raw mut point) };
     // SAFETY: the monitor handle comes straight from Windows.
-    let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+    work_area(unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) })
+}
+
+/// Work area of the monitor the dialog is on.
+fn work_area_of(dialog: HWND) -> RECT {
+    // SAFETY: the monitor handle comes straight from Windows.
+    work_area(unsafe { MonitorFromWindow(dialog, MONITOR_DEFAULTTONEAREST) })
+}
+
+fn work_area(monitor: HMONITOR) -> RECT {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
