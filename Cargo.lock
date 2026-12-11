@@ -1931,13 +1931,16 @@ name = "rustshot"
 version = "1.0.1"
 dependencies = [
  "anyhow",
+ "crc32fast",
  "directories",
+ "flate2",
  "fontdue",
  "global-hotkey",
  "image",
  "png",
  "rfd",
  "serde",
+ "simd-adler32",
  "softbuffer",
  "thiserror 2.0.21",
  "tiny-skia 0.12.0",

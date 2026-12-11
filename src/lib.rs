@@ -7,6 +7,7 @@ pub mod encode;
 pub mod frame;
 pub mod layout;
 pub mod menu_icons;
+pub mod png_parallel;
 pub mod raster;
 
 #[cfg(target_os = "windows")]
