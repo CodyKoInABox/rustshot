@@ -10,8 +10,8 @@ use windows::{
     Win32::{
         Foundation::POINT,
         Graphics::Gdi::{
-            CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, SelectObject,
-            BITMAPINFO, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
+            CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetObjectW,
+            SelectObject, BITMAP, BITMAPINFO, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
         },
         UI::WindowsAndMessaging::{
             DrawIconEx, GetCursorInfo, GetCursorPos, GetIconInfo, CURSORINFO, CURSOR_SHOWING,
@@ -160,42 +160,126 @@ fn composite_cursor(frame: Frame) -> Result<Frame> {
         return Ok(frame);
     }
 
+    draw_cursor(frame, HICON(cursor.hCursor.0), cursor.ptScreenPos)
+}
+
+/// Draws `cursor` with its hotspot at `screen` (physical desktop pixels).
+///
+/// Only the pixels under the cursor bitmap go through a GDI surface, so the
+/// cost no longer scales with the monitor size.
+fn draw_cursor(frame: Frame, cursor: HICON, screen: POINT) -> Result<Frame> {
     let mut icon = ICONINFO::default();
-    // SAFETY: the cursor handle came from GetCursorInfo and `icon` is writable.
-    unsafe { GetIconInfo(HICON(cursor.hCursor.0), &mut icon) }
+    // SAFETY: the cursor handle is valid for this call and `icon` is writable.
+    unsafe { GetIconInfo(cursor, &mut icon) }
         .context("failed to inspect the native cursor image")?;
     let icon = OwnedIconInfo(icon);
 
     let hotspot_x = i64::from(icon.0.xHotspot);
     let hotspot_y = i64::from(icon.0.yHotspot);
-    let draw_x = i64::from(cursor.ptScreenPos.x) - i64::from(frame.origin().x()) - hotspot_x;
-    let draw_y = i64::from(cursor.ptScreenPos.y) - i64::from(frame.origin().y()) - hotspot_y;
+    let draw_x = i64::from(screen.x) - i64::from(frame.origin().x()) - hotspot_x;
+    let draw_y = i64::from(screen.y) - i64::from(frame.origin().y()) - hotspot_y;
     let (Ok(draw_x), Ok(draw_y)) = (i32::try_from(draw_x), i32::try_from(draw_y)) else {
         return Ok(frame);
     };
 
+    let full = PatchRect {
+        x: 0,
+        y: 0,
+        width: frame.width(),
+        height: frame.height(),
+    };
+    let patch = match icon.bitmap_size() {
+        Some((width, height)) => {
+            match PatchRect::clipped(draw_x, draw_y, width, height, frame.width(), frame.height()) {
+                Some(patch) => patch,
+                // Entirely outside this monitor: nothing to draw.
+                None => return Ok(frame),
+            }
+        }
+        // Unknown size: fall back to compositing over the whole frame.
+        None => full,
+    };
+    composite_cursor_patch(frame, cursor, draw_x, draw_y, patch)
+}
+
+/// A non-empty pixel rectangle inside a frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PatchRect {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+impl PatchRect {
+    fn clipped(
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        frame_width: u32,
+        frame_height: u32,
+    ) -> Option<Self> {
+        let clip = |value: i64, limit: u32| -> u32 {
+            u32::try_from(value.clamp(0, i64::from(limit))).unwrap_or(limit)
+        };
+        let left = clip(i64::from(x), frame_width);
+        let top = clip(i64::from(y), frame_height);
+        let right = clip(i64::from(x) + i64::from(width), frame_width);
+        let bottom = clip(i64::from(y) + i64::from(height), frame_height);
+        (right > left && bottom > top).then_some(Self {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        })
+    }
+}
+
+/// Copies `patch` into a BGRA DIB, draws the cursor there, and copies it back.
+fn composite_cursor_patch(
+    frame: Frame,
+    cursor: HICON,
+    draw_x: i32,
+    draw_y: i32,
+    patch: PatchRect,
+) -> Result<Frame> {
     let origin = frame.origin();
     let width = frame.width();
     let height = frame.height();
     let mut rgba = frame.into_rgba();
-    let mut dib = DibSurface::new(width, height, rgba.len())?;
-    for (source, destination) in rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(dib.pixels_mut().as_chunks_mut::<4>().0.iter_mut())
+    let frame_stride = usize::try_from(width).context("frame width does not fit")? * RGBA_CHANNELS;
+    let patch_stride =
+        usize::try_from(patch.width).context("cursor width does not fit")? * RGBA_CHANNELS;
+    let patch_x = usize::try_from(patch.x).context("cursor x does not fit")? * RGBA_CHANNELS;
+    let patch_y = usize::try_from(patch.y).context("cursor y does not fit")?;
+    let rows = usize::try_from(patch.height).context("cursor height does not fit")?;
+    let mut dib = DibSurface::new(
+        patch.width,
+        patch.height,
+        rgba_len(patch.width, patch.height)?,
+    )?;
+
+    for (row, destination) in dib
+        .pixels_mut()
+        .chunks_exact_mut(patch_stride)
+        .take(rows)
+        .enumerate()
     {
-        destination.copy_from_slice(&[source[2], source[1], source[0], u8::MAX]);
+        let start = (patch_y + row) * frame_stride + patch_x;
+        swap_red_blue_opaque(&rgba[start..start + patch_stride], destination);
     }
 
+    let offset_x = i32::try_from(patch.x).context("cursor x exceeds the GDI limit")?;
+    let offset_y = i32::try_from(patch.y).context("cursor y exceeds the GDI limit")?;
     // SAFETY: the memory DC has a selected 32-bit DIB, the cursor handle is
     // valid for this call, and GDI clips drawing outside the DIB bounds.
     unsafe {
         DrawIconEx(
             dib.dc,
-            draw_x,
-            draw_y,
-            HICON(cursor.hCursor.0),
+            draw_x - offset_x,
+            draw_y - offset_y,
+            cursor,
             0,
             0,
             0,
@@ -209,16 +293,28 @@ fn composite_cursor(frame: Frame) -> Result<Frame> {
         return Err(WindowsError::from_thread()).context("failed to flush cursor drawing");
     }
 
-    for (source, destination) in dib
+    for (row, source) in dib
         .pixels_mut()
+        .chunks_exact(patch_stride)
+        .take(rows)
+        .enumerate()
+    {
+        let start = (patch_y + row) * frame_stride + patch_x;
+        swap_red_blue_opaque(source, &mut rgba[start..start + patch_stride]);
+    }
+    Frame::new(origin, width, height, rgba).context("cursor compositing produced an invalid frame")
+}
+
+/// Converts RGBA to BGRA (or back) with an opaque alpha byte.
+fn swap_red_blue_opaque(source: &[u8], destination: &mut [u8]) {
+    for (source, destination) in source
         .as_chunks::<4>()
         .0
         .iter()
-        .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
+        .zip(destination.as_chunks_mut::<4>().0.iter_mut())
     {
-        destination.copy_from_slice(&[source[2], source[1], source[0], u8::MAX]);
+        *destination = [source[2], source[1], source[0], u8::MAX];
     }
-    Frame::new(origin, width, height, rgba).context("cursor compositing produced an invalid frame")
 }
 
 fn capture_monitor(monitor: &Monitor) -> Result<Frame> {
@@ -318,6 +414,45 @@ struct CapturedMonitor {
 }
 
 struct OwnedIconInfo(ICONINFO);
+
+impl OwnedIconInfo {
+    /// The drawn cursor size: the color bitmap, or the top half of a
+    /// monochrome AND/XOR mask.
+    fn bitmap_size(&self) -> Option<(u32, u32)> {
+        let (bitmap, monochrome) = if self.0.hbmColor.is_invalid() {
+            (self.0.hbmMask, true)
+        } else {
+            (self.0.hbmColor, false)
+        };
+        if bitmap.is_invalid() {
+            return None;
+        }
+        let mut info = BITMAP::default();
+        // SAFETY: `bitmap` is a live GDI bitmap owned by this struct and `info`
+        // is a writable BITMAP of the size passed.
+        let written = unsafe {
+            GetObjectW(
+                HGDIOBJ(bitmap.0),
+                i32::try_from(size_of::<BITMAP>()).ok()?,
+                Some(std::ptr::from_mut(&mut info).cast()),
+            )
+        };
+        if written == 0 {
+            return None;
+        }
+        let height = if monochrome {
+            info.bmHeight / 2
+        } else {
+            info.bmHeight
+        };
+        Some((
+            u32::try_from(info.bmWidth)
+                .ok()
+                .filter(|width| *width > 0)?,
+            u32::try_from(height).ok().filter(|height| *height > 0)?,
+        ))
+    }
+}
 
 impl Drop for OwnedIconInfo {
     fn drop(&mut self) {
@@ -420,7 +555,77 @@ impl Drop for DibSurface {
 
 #[cfg(test)]
 mod tests {
-    use super::{composite_monitor, force_opaque_alpha, rgba_len, CapturedMonitor};
+    use super::{
+        composite_cursor_patch, composite_monitor, force_opaque_alpha, rgba_len, CapturedMonitor,
+        OwnedIconInfo, PatchRect,
+    };
+    use crate::frame::{Frame, PhysicalPoint};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetIconInfo, LoadCursorW, HICON, ICONINFO, IDC_ARROW, IDC_IBEAM,
+    };
+
+    fn sample_frame(width: u32, height: u32) -> Frame {
+        let rgba = (0..width * height * 4)
+            .map(|index| {
+                if index % 4 == 3 {
+                    255
+                } else {
+                    (index * 37 % 251) as u8
+                }
+            })
+            .collect();
+        Frame::new(PhysicalPoint::new(-7, 3), width, height, rgba).unwrap()
+    }
+
+    #[test]
+    fn patch_rect_clips_to_the_frame() {
+        assert_eq!(
+            PatchRect::clipped(-5, 2, 32, 32, 20, 10),
+            Some(PatchRect {
+                x: 0,
+                y: 2,
+                width: 20,
+                height: 8
+            })
+        );
+        assert_eq!(PatchRect::clipped(20, 0, 32, 32, 20, 10), None);
+        assert_eq!(PatchRect::clipped(-40, 0, 32, 32, 20, 10), None);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn cursor_patch_matches_compositing_over_the_whole_frame() {
+        for id in [IDC_ARROW, IDC_IBEAM] {
+            // SAFETY: loading a shared system cursor has no preconditions.
+            let cursor = HICON(unsafe { LoadCursorW(None, id) }.unwrap().0);
+            let mut info = ICONINFO::default();
+            // SAFETY: `cursor` is a valid shared cursor and `info` is writable.
+            unsafe { GetIconInfo(cursor, &mut info) }.unwrap();
+            let (width, height) = OwnedIconInfo(info).bitmap_size().expect("cursor size");
+            for (draw_x, draw_y) in [(10, 12), (-9, -4), (90, 50), (95, 2)] {
+                let frame = sample_frame(100, 60);
+                let full = PatchRect {
+                    x: 0,
+                    y: 0,
+                    width: 100,
+                    height: 60,
+                };
+                let expected =
+                    composite_cursor_patch(frame.clone(), cursor, draw_x, draw_y, full).unwrap();
+                let actual = match PatchRect::clipped(draw_x, draw_y, width, height, 100, 60) {
+                    Some(patch) => {
+                        composite_cursor_patch(frame.clone(), cursor, draw_x, draw_y, patch)
+                            .unwrap()
+                    }
+                    None => frame.clone(),
+                };
+                assert_eq!(actual, expected, "cursor at {draw_x},{draw_y}");
+                if draw_x == 10 {
+                    assert_ne!(actual, frame, "the cursor should change some pixels");
+                }
+            }
+        }
+    }
 
     #[test]
     fn forced_alpha_makes_every_capture_pixel_opaque() {
