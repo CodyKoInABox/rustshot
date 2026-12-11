@@ -1,0 +1,53 @@
+name: Performance
+
+# Informational only: reports the release executable size and a headless
+# micro-benchmark run on a real Windows runner. Shared runners are noisy, so the
+# numbers are trends, not gates; this job never fails a pull request.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  perf:
+    name: size and micro-benchmarks (informational)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: perf
+      - name: Build release executable and benchmark
+        run: cargo build --release --locked --bin rustshot --example perf_bench
+      - name: Report size and benchmark results
+        shell: pwsh
+        run: |
+          $exe = Get-Item target/release/rustshot.exe
+          $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name.Trim()
+          $summary = @(
+            '## RustShot performance (informational)',
+            '',
+            '| Metric | Value |',
+            '|---|---:|',
+            ('| rustshot.exe size (MSVC release) | {0:N0} bytes ({1:N1} KiB) |' -f $exe.Length, ($exe.Length / 1KB)),
+            "| Runner CPU | $cpu |",
+            '',
+            'Median wall-clock times from examples/perf_bench.rs --quick on synthetic',
+            'screenshot-like content. Shared runners are noisy; compare trends, not single runs.',
+            ''
+          )
+          $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          ./target/release/examples/perf_bench.exe --quick --markdown |
+            Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append

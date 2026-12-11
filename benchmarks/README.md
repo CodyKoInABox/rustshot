@@ -128,3 +128,19 @@ files are still useful when an individual iteration fails; the `error` column ex
 For credible comparisons, keep the display topology, DPI scaling, power mode, foreground workload,
 and benchmark parameters fixed. Run several complete benchmark sessions and compare their medians,
 not one isolated trial.
+
+## Headless micro-benchmarks
+
+`examples/perf_bench.rs` times RustShot's own hot paths without a desktop session: overlay
+dimming and redraw frames, region crop, annotation flattening, and PNG/JPEG encoding, at 1080p,
+1440p, and 4K, on synthetic screenshot-like content. It needs no Lightshot install.
+
+```powershell
+cargo run --release --example perf_bench              # all resolutions
+cargo run --release --example perf_bench -- 4K --markdown
+```
+
+The informational `Performance` workflow (`.github/workflows/perf.yml`) builds the release
+executable on `windows-latest` and writes its size plus a `--quick` benchmark run to the job
+summary for every pull request and push to `main`. Shared runners are noisy, so treat those
+numbers as trends; the job never fails a pull request.
