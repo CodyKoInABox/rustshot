@@ -15,8 +15,16 @@ internal Rust library crate.
   with `--autostart`. If the executable is moved, the stored path is updated the next time
   RustShot starts. Disabling RustShot in Task Manager's Startup apps or in Windows Settings is
   respected and shown as off.
+- Optional **copy as file**: set `clipboard_include_file = true` in `config.toml` to also offer
+  copied screenshots as a PNG file, so pasting into File Explorer or a mail attachment field
+  works. It is off by default because some apps (for example Outlook) attach a file instead of
+  inserting the image when a file is offered. The file is written only when an app asks for it,
+  into `%TEMP%\Rustshot\clipboard`, which keeps at most the four newest files from the last day.
 
 ### Changed
+
+- The clipboard is now owned by a small hidden window on its own thread instead of the editor
+  window, so clipboard data does not depend on the editor's lifetime.
 
 - Saving a PNG is faster: about 2.2x at the default setting and 2.6x at the fast setting on a
   3840x2160 screenshot, with files about 6-8% smaller.

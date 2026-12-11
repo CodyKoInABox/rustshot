@@ -19,7 +19,7 @@ use rustshot::{
             capture_monitor_at_with_cursor, capture_virtual_desktop_with_cursor,
             current_cursor_position,
         },
-        clipboard::copy_to_clipboard_with_owner,
+        clipboard::{copy_to_clipboard, CopyOptions},
         clock::LocalTime,
         print::{print_frame, PrintOutcome},
     },
@@ -503,13 +503,7 @@ impl RustshotApp {
             }
             OverlayOutcome::Copy(frame) => {
                 self.set_overlay_visible(false);
-                let result = self
-                    .overlay
-                    .as_ref()
-                    .context("region editor window no longer exists")
-                    .and_then(|overlay| overlay.owner_hwnd())
-                    .and_then(|owner| copy_to_clipboard_with_owner(&frame, owner));
-                match result {
+                match copy_to_clipboard(&frame, self.copy_options()) {
                     Ok(()) => {
                         self.remember_overlay_preferences();
                         self.overlay = None;
@@ -535,13 +529,7 @@ impl RustshotApp {
 
     fn finish_region_automatically(&mut self, frame: Frame) {
         if self.config.region_auto_copy {
-            let result = self
-                .overlay
-                .as_ref()
-                .context("region selection window no longer exists")
-                .and_then(|overlay| overlay.owner_hwnd())
-                .and_then(|owner| copy_to_clipboard_with_owner(&frame, owner));
-            if let Err(error) = result {
+            if let Err(error) = copy_to_clipboard(&frame, self.copy_options()) {
                 show_error("Could not copy screenshot", &error.to_string());
                 return;
             }
@@ -554,6 +542,12 @@ impl RustshotApp {
             self.spawn_save(frame, destination, SaveOrigin::Autosave, false);
         } else {
             self.busy = false;
+        }
+    }
+
+    const fn copy_options(&self) -> CopyOptions {
+        CopyOptions {
+            include_file: self.config.clipboard_include_file,
         }
     }
 

@@ -149,6 +149,11 @@ fn report_text(config: &Config, log_path: &std::path::Path, recent_log: &str) ->
     let _ = writeln!(report, "Monitor scope: {:?}", config.monitor_scope);
     let _ = writeln!(report, "Include cursor: {}", config.include_cursor);
     let _ = writeln!(report, "Region auto-copy: {}", config.region_auto_copy);
+    let _ = writeln!(
+        report,
+        "Copy includes file: {}",
+        config.clipboard_include_file
+    );
     let _ = writeln!(report, "Region autosave: {}", config.region_autosave);
     let _ = writeln!(report);
     let _ = writeln!(report, "Recent diagnostic log");

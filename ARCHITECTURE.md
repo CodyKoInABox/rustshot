@@ -38,8 +38,11 @@ captured pixels and clipboard contents are never logged.
 - `encode`: PNG/JPEG encoding and collision-safe, atomic output writes.
 - `platform/windows/capture`: monitor and virtual-desktop capture.
 - `dib`: platform-independent packed `CF_DIB` serialization (bottom-up, 32-bit `BI_RGB`, opaque).
-- `platform/windows/clipboard`: lossless clipboard export that publishes `CF_DIB` and the registered
-  `PNG` format in one session; Windows synthesizes `CF_DIBV5` and `CF_BITMAP` from the DIB.
+- `platform/windows/clipboard`: lossless clipboard export from a hidden message-only owner window
+  on its own thread. One session publishes `CF_DIB` and the registered `PNG` format as real data
+  (Windows synthesizes `CF_DIBV5` and `CF_BITMAP`). With `clipboard_include_file`, it adds a
+  delay-rendered `CF_HDROP` and `Preferred DropEffect`. `shutdown` destroys the owner window so
+  `WM_RENDERALLFORMATS` writes delayed data before exit.
 - `platform/windows/print`: native printer selection and aspect-fit raster printing.
 - `platform/windows/autostart`: optional per-user `Run` startup entry, `StartupApproved` handling,
   and stored-path refresh for portable installs. The registry is its source of truth.

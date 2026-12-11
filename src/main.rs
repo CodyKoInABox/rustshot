@@ -51,7 +51,10 @@ fn main() {
             &error.to_string(),
         );
     }
-    if let Err(error) = app::run() {
+    let result = app::run();
+    // Turns delay-rendered clipboard formats into real data before exiting.
+    rustshot::platform::windows::clipboard::shutdown();
+    if let Err(error) = result {
         diagnostics::record_error("Rustshot could not start", &error.to_string());
         rfd::MessageDialog::new()
             .set_level(rfd::MessageLevel::Error)

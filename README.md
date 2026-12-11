@@ -93,6 +93,8 @@ Supported settings include:
 - optional cursor inclusion;
 - PNG compression and JPEG quality;
 - automatic region copy and save;
+- optionally copying screenshots as a file too (`clipboard_include_file` in `config.toml`, off by
+  default);
 - launch at Windows startup (off by default);
 - autosave destination; and
 - last-used editor tool, color, and stroke width.
@@ -109,6 +111,15 @@ The registry is the only place this option is stored. If you move the portable e
 option is on, RustShot updates the stored path the next time it starts. If you disable RustShot in
 Task Manager's **Startup apps** tab or in **Settings > Apps > Startup**, RustShot shows the option
 as off and does not turn it back on. Turning it on again from RustShot re-enables it.
+
+### Copying
+
+**Copy** puts the screenshot on the clipboard as a PNG and as a classic bitmap, so it pastes as an
+image into browsers, chat apps, Office, Paint, and image editors. To also paste it as a file into
+File Explorer or an attachment field, set `clipboard_include_file = true` in `config.toml`. The
+file is written to `%TEMP%\Rustshot\clipboard` only when an app asks for it, and only the four
+newest files from the last day are kept. The option is off by default because some apps, such as
+Outlook, attach a file instead of inserting the image when a file is offered.
 
 The **Create diagnostic report** tray command produces a reviewable text report containing version,
 architecture, relevant settings, paths, and recent errors.
