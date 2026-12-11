@@ -97,6 +97,14 @@ internal Rust library crate.
   no longer copies the whole image when you press copy, save or print. On a 3840x2160 screenshot under
   Wine on an 8-thread box that is about 3x less encode work on the critical path (about 53 ms down to
   16 ms for the editor export, bitmap and PNG together). The clipboard PNG is also smaller on UI content.
+- The clipboard PNG picks its compressor by core count. Up to seven threads it uses fdeflate (literals
+  and zero runs, no matching) in the same bands, which is about 2x faster than zlib level 1 on one or
+  two cores and still ahead on four; with eight or more it keeps zlib level 1, which needs the
+  extra cores to catch up but writes much smaller files on UI content. The fdeflate bands are
+  filtered and compressed 64 KiB at a time while still in cache, and their checksum comes from
+  fdeflate itself. On a 3840x2160 corpus under Wine, pinned to 1, 2 and 4 cores, the clipboard PNG
+  takes the same time as the old single-threaded png crate path on one core and about 1.8x and
+  3x less on two and four (see the pull request for the table).
 - **Esc steps back one level at a time**: it closes an open popup or discards the text or
   callout being typed, then cancels a drag, then deselects the selected object, and only then
   cancels the capture. Esc never deletes annotations.

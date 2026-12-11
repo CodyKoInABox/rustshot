@@ -14,7 +14,7 @@ use thiserror::Error;
 use crate::{
     config::{Config, PngCompression as ConfigPngCompression, ScreenshotFormat},
     frame::Frame,
-    png_parallel::{encode_png, Filtering, Pixels, Settings},
+    png_parallel::{encode_png, Compression, Filtering, Pixels, Settings},
 };
 
 const TEMP_FILE_ATTEMPTS: usize = 32;
@@ -158,7 +158,7 @@ pub fn encode(frame: &Frame, options: EncodeOptions) -> Result<Vec<u8>, EncodeEr
                     frame.height(),
                     pixels,
                     Settings {
-                        level: 6,
+                        compression: Compression::Zlib(6),
                         threads: png_threads(),
                         filtering: Filtering::Adaptive,
                     },
@@ -168,7 +168,7 @@ pub fn encode(frame: &Frame, options: EncodeOptions) -> Result<Vec<u8>, EncodeEr
                     frame.height(),
                     pixels,
                     Settings {
-                        level: 9,
+                        compression: Compression::Zlib(9),
                         threads: png_threads(),
                         filtering: Filtering::Adaptive,
                     },
@@ -188,13 +188,21 @@ pub fn encode(frame: &Frame, options: EncodeOptions) -> Result<Vec<u8>, EncodeEr
     Ok(encoded)
 }
 
+/// From this many threads on, the clipboard PNG uses zlib level 1; below it, fdeflate.
+///
+/// Both run in bands with Sub filtering. fdeflate (literals and zero runs only) is 2x faster
+/// than zlib level 1 on one or two cores and still ahead on four, and zlib level 1 needs the
+/// extra cores to catch up while writing 25% to 85% smaller files on UI content. Measured in
+/// `examples/png_bench.rs` and `examples/perf_bench.rs`.
+const ZLIB_CLIPBOARD_MIN_THREADS: usize = 8;
+
 /// Encodes an opaque PNG for the clipboard's registered "PNG" format.
 ///
-/// Copy latency matters more than size here. Bands are filtered with Sub only and deflated
-/// at zlib level 1 across `threads` threads, which on a 3840x2160 screenshot is faster than
-/// the png crate's single-threaded fdeflate mode (in this build, 2-3x with 4 threads) and
-/// also writes smaller files on UI content. Alpha is dropped inside the workers: the PNG is
-/// plain 8-bit RGB, matching the opaque DIB published alongside.
+/// Copy latency matters more than size here. Bands are filtered with Sub only and compressed
+/// across `threads` threads: with fdeflate on up to seven, which is never slower than the old
+/// single-threaded png crate path on any core count, and with zlib level 1 on eight or more,
+/// where its smaller output costs nothing extra. Alpha is dropped inside the workers: the PNG
+/// is plain 8-bit RGB, matching the opaque DIB published alongside.
 #[must_use]
 pub fn encode_clipboard_png(frame: &Frame, threads: usize) -> Vec<u8> {
     encode_png(
@@ -202,7 +210,11 @@ pub fn encode_clipboard_png(frame: &Frame, threads: usize) -> Vec<u8> {
         frame.height(),
         Pixels::OpaqueRgba(frame.rgba()),
         Settings {
-            level: 1,
+            compression: if threads >= ZLIB_CLIPBOARD_MIN_THREADS {
+                Compression::Zlib(1)
+            } else {
+                Compression::Fdeflate
+            },
             threads,
             filtering: Filtering::Sub,
         },
