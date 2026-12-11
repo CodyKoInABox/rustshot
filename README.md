@@ -40,7 +40,7 @@ These changes are on `main` and ship with the next release:
   Optionally, it can also offer the screenshot as a file.
 - Optional launch at Windows startup.
 - Redesigned Settings dialog and tray menu, with quick toggles and a configurable left-click action.
-- Faster PNG saving, and faster release builds overall.
+- Faster PNG saving, faster release builds overall, and less repainting while dragging a selection.
 
 See the [changelog](CHANGELOG.md) for details.
 
