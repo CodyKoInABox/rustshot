@@ -25,7 +25,9 @@ use rustshot::{
         clipboard::{copy_to_clipboard, CopyOptions},
         clock::LocalTime,
         print::{print_frame, PrintOutcome},
+        windows_list::snap_window_rects,
     },
+    snap::SnapTargets,
 };
 use tray_icon::{
     menu::{CheckMenuItem, Icon as MenuBitmap, IconMenuItem, Menu, MenuEvent, PredefinedMenuItem},
@@ -169,6 +171,8 @@ enum AppEvent {
     CaptureFinished {
         kind: CaptureKind,
         result: Result<Frame, String>,
+        /// Windows the region overlay can snap to; empty unless snapping is on.
+        snap: SnapTargets,
     },
     SaveFinished {
         origin: SaveOrigin,
@@ -511,6 +515,7 @@ impl RustshotApp {
         };
         self.busy = true;
         let include_cursor = self.config.include_cursor;
+        let snap_to_windows = self.config.snap_to_windows && matches!(kind, CaptureKind::Region);
         let proxy = self.proxy.clone();
         thread::spawn(move || {
             let result = match kind {
@@ -532,7 +537,18 @@ impl RustshotApp {
             // "{:#}" keeps the Windows cause (for example "Access is denied" on the lock screen
             // or a secure desktop) instead of only the outermost context message.
             .map_err(|error| format!("{error:#}"));
-            let _ = proxy.send_event(AppEvent::CaptureFinished { kind, result });
+            // Enumerated once, right after the capture, so the list matches the frozen
+            // screenshot and pointer moves never call into Windows.
+            let snap = match (&result, snap_to_windows) {
+                (Ok(frame), true) => SnapTargets::from_windows(
+                    frame.origin(),
+                    frame.width(),
+                    frame.height(),
+                    &snap_window_rects(),
+                ),
+                _ => SnapTargets::empty(),
+            };
+            let _ = proxy.send_event(AppEvent::CaptureFinished { kind, result, snap });
         });
     }
 
@@ -541,6 +557,7 @@ impl RustshotApp {
         event_loop: &ActiveEventLoop,
         kind: CaptureKind,
         result: Result<Frame, String>,
+        snap: SnapTargets,
     ) {
         let frame = match result {
             Ok(frame) => frame,
@@ -561,6 +578,7 @@ impl RustshotApp {
                     stroke_width: self.config.editor_stroke_width,
                 },
                 self.config.region_auto_copy || self.config.region_autosave,
+                snap,
             ) {
                 Ok(overlay) => self.overlay = Some(overlay),
                 Err(error) => {
@@ -1027,8 +1045,8 @@ impl ApplicationHandler<AppEvent> for RustshotApp {
                 TrayLeftClick::Menu => {}
             },
             AppEvent::Tray(_) => {}
-            AppEvent::CaptureFinished { kind, result } => {
-                self.handle_capture_finished(event_loop, kind, result);
+            AppEvent::CaptureFinished { kind, result, snap } => {
+                self.handle_capture_finished(event_loop, kind, result, snap);
             }
             AppEvent::SaveFinished { origin, result } => match (origin, result) {
                 (SaveOrigin::Autosave, Ok(_)) => self.busy = false,

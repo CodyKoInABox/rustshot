@@ -85,6 +85,61 @@ impl SnapTargets {
     }
 }
 
+/// The hover and click state of window snapping during the selection phase.
+///
+/// Before the button goes down the window under the pointer is highlighted. Pressing on it
+/// remembers that window; if the pointer then stays within CLICK_SLOP the release selects the
+/// window, and once it moves farther the gesture becomes an ordinary free drag.
+#[derive(Clone, Debug, Default)]
+pub struct SnapState {
+    targets: SnapTargets,
+    hover: Option<SnapRect>,
+    press: Option<SnapRect>,
+}
+
+impl SnapState {
+    #[must_use]
+    pub fn new(targets: SnapTargets) -> Self {
+        Self {
+            targets,
+            hover: None,
+            press: None,
+        }
+    }
+
+    /// Feeds a pointer move. anchor is where the button went down, if it is down. Returns
+    /// whether the highlighted window changed, so the caller knows to repaint.
+    pub fn pointer_moved(&mut self, cursor: (i32, i32), anchor: Option<(i32, i32)>) -> bool {
+        let before = self.highlighted(anchor.is_some());
+        match anchor {
+            Some(anchor) if !is_click(anchor, cursor) => self.press = None,
+            Some(_) => {}
+            None => self.hover = self.targets.topmost_at(cursor.0, cursor.1),
+        }
+        before != self.highlighted(anchor.is_some())
+    }
+
+    /// The button went down: a window under the pointer becomes the click candidate.
+    pub fn pressed(&mut self) {
+        self.press = self.hover;
+    }
+
+    /// The button came up. Returns the window to select when this was a click on one.
+    pub fn released(&mut self) -> Option<SnapRect> {
+        self.press.take()
+    }
+
+    /// The window to draw as the pending selection, if any.
+    #[must_use]
+    pub fn highlighted(&self, button_down: bool) -> Option<SnapRect> {
+        if button_down {
+            self.press
+        } else {
+            self.hover
+        }
+    }
+}
+
 /// Whether a press at `anchor` and release at `release` is a click rather than a drag.
 #[must_use]
 pub fn is_click(anchor: (i32, i32), release: (i32, i32)) -> bool {
@@ -163,5 +218,48 @@ mod tests {
         assert!(is_click((100, 100), (104, 96)));
         assert!(!is_click((100, 100), (105, 100)));
         assert!(!is_click((100, 100), (100, 80)));
+    }
+
+    #[test]
+    fn click_on_a_hovered_window_selects_it_and_a_drag_does_not() {
+        let windows = [rect(100, 100, 300, 200)];
+        let targets = SnapTargets::from_windows(PhysicalPoint::new(0, 0), 800, 600, &windows);
+        let mut state = SnapState::new(targets);
+
+        assert!(!state.pointer_moved((50, 50), None), "no window yet");
+        assert!(
+            state.pointer_moved((150, 150), None),
+            "entering a window highlights it"
+        );
+        assert!(
+            !state.pointer_moved((160, 160), None),
+            "same window, nothing to repaint"
+        );
+        assert_eq!(state.highlighted(false).unwrap().width, 300);
+
+        // Press and release without moving: a click selects the window.
+        state.pressed();
+        assert_eq!(state.highlighted(true).unwrap().width, 300);
+        assert!(!state.pointer_moved((162, 158), Some((160, 160))));
+        assert_eq!(state.released().unwrap().height, 200);
+        assert_eq!(state.released(), None, "consumed once");
+
+        // Press, then drag far: the highlight goes away and release selects nothing.
+        state.pointer_moved((150, 150), None);
+        state.pressed();
+        assert!(
+            state.pointer_moved((300, 300), Some((150, 150))),
+            "drag drops the highlight"
+        );
+        assert_eq!(state.highlighted(true), None);
+        assert_eq!(state.released(), None);
+    }
+
+    #[test]
+    fn pressing_outside_every_window_never_snaps() {
+        let mut state = SnapState::new(SnapTargets::empty());
+        state.pointer_moved((10, 10), None);
+        state.pressed();
+        assert_eq!(state.released(), None);
     }
 }
