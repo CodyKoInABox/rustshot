@@ -127,7 +127,7 @@ After selecting a region, annotations remain editable until export.
 | `Y` / `Ctrl+Y` / `Ctrl+Shift+Z` | Redo |
 | `X` | Clear annotations |
 | `S`, `C`, `O` (or `Ctrl+S`, `Ctrl+C`, `Ctrl+P`) | Save As, copy, print |
-| `F` | Pin the image to the screen (also the last toolbar button) |
+| `F` | Pin the image to the screen (also the last toolbar button). While selecting, before the editor opens, `F` pins the region being dragged out, or the highlighted window, where it is |
 | Arrow keys | Nudge the selected object by 1 px (10 px with `Shift`); with the crop tool, or with Select and nothing selected, move the captured region |
 | `Enter` | Copy |
 | `Escape` | Step back: close a popup or discard the text being typed, then cancel a drag, then deselect the selected object, and only then cancel the capture |

@@ -185,7 +185,7 @@ messages! {
     PinActualSize => ("Zoom 100%\t1", "Zoom 100%\t1"),
     PinOpacity => ("Opacity", "Opacidade"),
     PinClose => ("Close\tEsc", "Fechar\tEsc"),
-    HintsDefault => ("V Select  P Pen  T Text  B Redact  G Crop  K Color  Enter Copy  S Save  Esc Cancel", "V Selecionar  P Caneta  T Texto  B Ocultar  G Cortar  K Cor  Enter Copiar  S Salvar  Esc Cancelar"),
+    HintsDefault => ("V Select  P Pen  T Text  B Redact  G Crop  K Color  Enter Copy  S Save  F Pin  Esc Cancel", "V Selecionar  P Caneta  T Texto  B Ocultar  G Cortar  K Cor  Enter Copiar  S Salvar  F Fixar  Esc Cancelar"),
     HintsSelected => ("Delete Remove  Arrows Nudge  K Color  Enter Copy  S Save  Esc Deselect", "Delete Remover  Setas Mover  K Cor  Enter Copiar  S Salvar  Esc Desmarcar"),
     HintsText => ("Enter Done  Shift+Enter New line  Esc Discard", "Enter Concluir  Shift+Enter Nova linha  Esc Descartar"),
     HintsPopup => ("Click to pick  Esc Close", "Clique para escolher  Esc Fechar"),

@@ -7,6 +7,7 @@ internal Rust library crate.
 ## [Unreleased]
 
 ### Added
+- **Pin a region while selecting it.** Before the editor opens, pressing `F` while dragging out a region, or while a window is highlighted, pins that region where it is on the screen and closes the overlay without opening the editor. The editor's hint bar now lists `F Pin`.
 - **Close all pins** in the tray menu, shown only while at least one pin is open.
 - **Optional shortcut to pin the clipboard image.** Set `pin_clipboard_shortcut` in `config.toml`
   (unset by default, and not written to the file while unset). It pins the bitmap image on the clipboard at
