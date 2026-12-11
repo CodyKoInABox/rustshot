@@ -61,6 +61,7 @@ jobs:
           # test. It only reports: a failure here never fails the job.
           $lines = cargo test --release --locked --bin rustshot editor_frame_cost -- --ignored --nocapture |
             Where-Object { $_ -like '|*' }
+          $lines | Out-File -FilePath (Join-Path $env:RUNNER_TEMP 'overlay-rows.txt') -Encoding utf8
           $summary = @(
             '',
             '### Overlay frame cost (median ms per frame, synthetic content)',
@@ -70,6 +71,18 @@ jobs:
           )
           ($summary + $lines) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           $summary + $lines
+      - name: Compare overlay frame cost with the stored baseline
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          # Warns in the summary when a row is more than 25% plus 0.05 ms slower than
+          # benchmarks/overlay-baseline.csv. Never fails: the script always exits 0.
+          $rows = Join-Path $env:RUNNER_TEMP 'overlay-rows.txt'
+          if (Test-Path $rows) {
+            $report = python benchmarks/compare_overlay.py $rows benchmarks/overlay-baseline.csv
+            $report | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+            $report
+          }
       - name: Measure pinned screenshots
         shell: pwsh
         continue-on-error: true

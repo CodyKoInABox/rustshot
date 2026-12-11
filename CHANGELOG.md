@@ -19,6 +19,13 @@ internal Rust library crate.
 
 ### Performance
 
+- **Cheaper selection repaints.** The overlay's dim and copy row kernels have an AVX2 build, chosen
+  at run time (the baseline x86-64 build had no 32-bit vector multiply, so dimming ran scalar). The
+  output is identical. Headless, Wine: the highlight jumping between windows 0.66 / 2.7 ms to
+  0.41 / 2.1 ms at 1080p / 4K, and a full repaint of the dimmed screen about 2x cheaper.
+- The informational perf job compares the overlay benchmark with a stored baseline and warns in
+  the job summary; it never fails.
+
 - **Selecting a region repaints less.** The selection phase now uses the same damage tracking as
   the editor instead of its own special case, and dragging an edge repaints only the strips between
   the old and the new edge. Headless median per frame (Wine, release build; a Windows runner will
