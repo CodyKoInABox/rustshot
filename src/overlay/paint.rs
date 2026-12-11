@@ -87,6 +87,20 @@ impl Clip {
             && self.bottom >= other.bottom
     }
 
+    /// The parts of this rectangle outside `other`, as up to four disjoint
+    /// rectangles (a band above, a band below, then the sides in between).
+    pub fn subtract(self, other: Self) -> [Option<Self>; 4] {
+        let Some(shared) = self.intersect(other) else {
+            return [Some(self), None, None, None];
+        };
+        [
+            Self::from_edges(self.left, self.top, self.right, shared.top),
+            Self::from_edges(self.left, shared.bottom, self.right, self.bottom),
+            Self::from_edges(self.left, shared.top, shared.left, shared.bottom),
+            Self::from_edges(shared.right, shared.top, self.right, shared.bottom),
+        ]
+    }
+
     pub fn union(self, other: Self) -> Self {
         Self {
             left: self.left.min(other.left),
@@ -115,6 +129,11 @@ pub(super) struct PaintOp {
     /// The call reads other pixels of the buffer, not just the one it writes
     /// (pixelation averages blocks), so it must be repainted whole or not at all.
     reads: bool,
+    /// Set for calls that paint exactly `bounds` with content that depends on
+    /// nothing else but this value (a source copy, say). When two frames hold
+    /// such calls with the same slot but different bounds, only the parts of the
+    /// rectangles that are not shared can differ.
+    slot: Option<u64>,
 }
 
 thread_local! {
@@ -125,11 +144,6 @@ thread_local! {
 /// The rectangle the drawing primitives may currently write to.
 pub(super) fn clip() -> Clip {
     PAINT_CLIP.get()
-}
-
-/// Whether drawing calls are being recorded rather than painted.
-pub(super) fn is_recording() -> bool {
-    RECORDED.with_borrow(Option::is_some)
 }
 
 /// Called first by every drawing primitive. While recording it notes the call
@@ -147,6 +161,31 @@ pub(super) fn record_op(bounds: Option<Clip>, reads: bool, key: impl Hash) -> bo
                 key: hasher.finish(),
                 bounds,
                 reads,
+                slot: None,
+            });
+        }
+        true
+    })
+}
+
+/// [record_op] for a call that paints exactly `bounds` with content identified
+/// by `slot` (see [PaintOp]'s `slot`).
+pub(super) fn record_rect_op(bounds: Option<Clip>, slot: impl Hash) -> bool {
+    RECORDED.with_borrow_mut(|recorded| {
+        let Some(ops) = recorded else {
+            return false;
+        };
+        if let Some(bounds) = bounds {
+            let mut slot_hasher = DefaultHasher::new();
+            slot.hash(&mut slot_hasher);
+            let slot = slot_hasher.finish();
+            let mut hasher = DefaultHasher::new();
+            (slot, bounds.left, bounds.top, bounds.right, bounds.bottom).hash(&mut hasher);
+            ops.push(PaintOp {
+                key: hasher.finish(),
+                bounds,
+                reads: false,
+                slot: Some(slot),
             });
         }
         true
@@ -191,6 +230,9 @@ const MAX_DAMAGE_RECTS: usize = 8;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct Damage {
     rects: [Option<Clip>; MAX_DAMAGE_RECTS],
+    /// Pixels two rectangles may waste before merging them stops paying off; see
+    /// [acceptable_waste].
+    merge_free: i64,
 }
 
 impl Damage {
@@ -240,7 +282,9 @@ impl Damage {
             .min_by_key(|(_, waste)| *waste);
         let free = self.rects.iter().position(Option::is_none);
         match (cheapest, free) {
-            (Some((index, waste)), _) if waste <= acceptable_waste(self.rects[index], area) => {
+            (Some((index, waste)), _)
+                if waste <= acceptable_waste(self.rects[index], area, self.merge_free) =>
+            {
                 self.merge_into(index, area);
             }
             (_, Some(slot)) => self.rects[slot] = Some(area),
@@ -260,7 +304,8 @@ impl Damage {
         loop {
             let cheap = self.rects.iter().position(|other| {
                 other.is_some_and(|other| {
-                    merge_waste(grown, other) <= acceptable_waste(Some(grown), other)
+                    merge_waste(grown, other)
+                        <= acceptable_waste(Some(grown), other, self.merge_free)
                 })
             });
             match cheap {
@@ -284,17 +329,19 @@ fn merge_waste(a: Clip, b: Clip) -> i64 {
 }
 
 /// Merging is worth it while it wastes less than another clipped paint pass
-/// costs (one pass walks every drawing call, about as long as repainting
-/// [MERGE_FREE_PIXELS] pixels), or a quarter of what is repainted anyway. An
-/// L-shaped change along two edges of a large region stays two rectangles
-/// instead of becoming the whole region.
-fn acceptable_waste(rect: Option<Clip>, area: Clip) -> i64 {
+/// costs, or a quarter of what is repainted anyway. A pass walks every drawing
+/// call, so its cost grows with the call count; `merge_free` is that cost in
+/// pixels. An L-shaped change along two edges of a large region stays two
+/// rectangles instead of becoming the whole region.
+fn acceptable_waste(rect: Option<Clip>, area: Clip, merge_free: i64) -> i64 {
     let needed = rect.map_or(0, pixels) + pixels(area);
-    (needed / 4).max(MERGE_FREE_PIXELS)
+    (needed / 4).max(merge_free)
 }
 
-/// See [acceptable_waste]; measured with the `editor_frame_cost` benchmark.
-const MERGE_FREE_PIXELS: i64 = 256 * 256;
+/// Pixels a clipped pass costs per drawing call walked: a pass over the editor's
+/// ~300 calls costs about as much as painting 30,000 pixels (measured with the
+/// `editor_frame_cost` benchmark).
+const MERGE_FREE_PIXELS_PER_CALL: i64 = 100;
 
 /// How far ahead [damage] looks for the point where two display lists agree again.
 const RESYNC_WINDOW: usize = 64;
@@ -324,8 +371,12 @@ pub(super) fn damage(before: &[PaintOp], after: &[PaintOp]) -> Damage {
     // Match equal operations in order and damage only the unmatched ones. Any
     // in-order matching of equal operations keeps the argument above: a pixel
     // touched only by matched operations sees the same calls in the same order.
-    let mut damage = Damage::default();
-    let mut add = |ops: &[PaintOp]| {
+    let mut damage = Damage {
+        merge_free: i64::try_from(after.len()).unwrap_or(i64::MAX / 1024)
+            * MERGE_FREE_PIXELS_PER_CALL,
+        ..Damage::default()
+    };
+    let add = |damage: &mut Damage, ops: &[PaintOp]| {
         for op in ops {
             damage.add(op.bounds);
         }
@@ -352,13 +403,33 @@ pub(super) fn damage(before: &[PaintOp], after: &[PaintOp]) -> Damage {
                 }
             })
             .unwrap_or((1, 1));
-        add(&old[i..i + skip_old]);
-        add(&new[j..j + skip_new]);
+        let (removed, added) = (&old[i..i + skip_old], &new[j..j + skip_new]);
+        if removed.len() == added.len() {
+            // Calls replaced one for one, between the same two unchanged calls.
+            for (before, after) in removed.iter().zip(added) {
+                if before.slot.is_some() && before.slot == after.slot {
+                    // The same call on another rectangle: pixels in both
+                    // rectangles get the same content, so only the rest can change.
+                    for rect in before.bounds.subtract(after.bounds).into_iter().flatten() {
+                        damage.add(rect);
+                    }
+                    for rect in after.bounds.subtract(before.bounds).into_iter().flatten() {
+                        damage.add(rect);
+                    }
+                } else {
+                    damage.add(before.bounds);
+                    damage.add(after.bounds);
+                }
+            }
+        } else {
+            add(&mut damage, removed);
+            add(&mut damage, added);
+        }
         i += skip_old;
         j += skip_new;
     }
-    add(&old[i..]);
-    add(&new[j..]);
+    add(&mut damage, &old[i..]);
+    add(&mut damage, &new[j..]);
     // An operation that reads its neighbours gives different results when any
     // pixel under it changed, and a clipped repaint would read stale pixels
     // outside the clip, so it is repainted whole.
@@ -388,6 +459,7 @@ mod tests {
             // Spread along the diagonal so separate calls are far apart.
             bounds: Clip::from_rect(left, left, 10, 10).unwrap(),
             reads,
+            slot: None,
         }
     }
 
@@ -475,15 +547,70 @@ mod tests {
             key: 1,
             bounds: Clip::from_rect(0, 0, 1000, 2).unwrap(),
             reads: false,
+            slot: None,
         };
         let right = PaintOp {
             key: 2,
             bounds: Clip::from_rect(990, 0, 10, 600).unwrap(),
             reads: false,
+            slot: None,
         };
         let damage = damage(&[], &[top, right]);
         assert_eq!(damage.rects().count(), 2);
         assert!(damage.area() < 10_000);
+    }
+
+    fn rect_op(slot: u64, left: i32, top: i32, width: i32, height: i32) -> PaintOp {
+        let ops = record(Vec::new(), || {
+            record_rect_op(Clip::from_rect(left, top, width, height), slot);
+        });
+        ops[0]
+    }
+
+    #[test]
+    fn a_resized_rectangle_call_only_damages_the_rectangles_that_differ() {
+        let before = [rect_op(1, 100, 100, 800, 600)];
+        let after = [rect_op(1, 100, 100, 803, 604)];
+        let damage = damage(&before, &after);
+        // Two thin strips (right and bottom), not the 800x600 region.
+        assert_eq!(damage.area(), 3 * 604 + 4 * 800);
+        assert_eq!(damage.rects().count(), 2);
+        // Shrinking again damages the same strips.
+        assert_eq!(super::damage(&after, &before).area(), 3 * 604 + 4 * 800);
+        // A different slot or a disjoint rectangle damages both whole rectangles.
+        let other = [rect_op(2, 100, 100, 803, 604)];
+        assert_eq!(
+            super::damage(&before, &other).bounding(),
+            Clip::from_rect(100, 100, 803, 604)
+        );
+    }
+
+    #[test]
+    fn subtract_splits_into_disjoint_pieces_that_cover_the_difference() {
+        let outer = Clip::from_rect(0, 0, 20, 20).unwrap();
+        let inner = Clip::from_rect(5, 5, 20, 8).unwrap();
+        let pieces: Vec<Clip> = outer.subtract(inner).into_iter().flatten().collect();
+        let covered = |x: i32, y: i32| {
+            pieces
+                .iter()
+                .any(|p| x >= p.left && x < p.right && y >= p.top && y < p.bottom)
+        };
+        for y in -1..22 {
+            for x in -1..22 {
+                let in_outer = (0..20).contains(&x) && (0..20).contains(&y);
+                let in_inner = (5..25).contains(&x) && (5..13).contains(&y);
+                assert_eq!(covered(x, y), in_outer && !in_inner, "({x}, {y})");
+            }
+        }
+        for (index, a) in pieces.iter().enumerate() {
+            for b in pieces.iter().skip(index + 1) {
+                assert!(!a.intersects(*b));
+            }
+        }
+        assert_eq!(
+            outer.subtract(Clip::from_rect(50, 50, 5, 5).unwrap())[0],
+            Some(outer)
+        );
     }
 
     #[test]
@@ -492,6 +619,7 @@ mod tests {
             key: 7,
             bounds: Clip::from_rect(0, 0, 100, 10).unwrap(),
             reads: true,
+            slot: None,
         };
         let before = [op(1, 0, false), wide];
         let after = [op(2, 0, false), wide];
@@ -504,6 +632,7 @@ mod tests {
             key: 8,
             bounds: Clip::from_rect(500, 0, 10, 10).unwrap(),
             reads: true,
+            slot: None,
         };
         assert_eq!(
             damage(&[op(1, 0, false), far], &[op(2, 0, false), far]).bounding(),
