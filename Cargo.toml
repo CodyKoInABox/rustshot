@@ -25,6 +25,7 @@ directories = "6.0"
 fontdue = "0.9"
 global-hotkey = "0.8"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+png = "0.18"
 rfd = "0.17"
 serde = { version = "1.0", features = ["derive"] }
 softbuffer = "0.4"
@@ -73,3 +74,19 @@ unsafe_code = "warn"
 
 [lints.clippy]
 all = "warn"
+
+# Hot PNG/deflate code is worth full optimization; the rest stays size-optimized.
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3
+
+[profile.release.package.simd-adler32]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3

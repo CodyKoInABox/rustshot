@@ -2,6 +2,7 @@
 
 pub mod annotation;
 pub mod config;
+pub mod dib;
 pub mod encode;
 pub mod frame;
 pub mod layout;

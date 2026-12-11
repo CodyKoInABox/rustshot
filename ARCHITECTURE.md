@@ -42,7 +42,9 @@ captured pixels and clipboard contents are never logged.
   secure raster effects, and flattening.
 - `encode`: PNG/JPEG encoding and collision-safe, atomic output writes.
 - `platform/windows/capture`: monitor and virtual-desktop capture.
-- `platform/windows/clipboard`: a lossless Windows DIB clipboard transfer.
+- `dib`: platform-independent packed `CF_DIB` serialization (bottom-up, 32-bit `BI_RGB`, opaque).
+- `platform/windows/clipboard`: lossless clipboard export that publishes `CF_DIB` and the registered
+  `PNG` format in one session; Windows synthesizes `CF_DIBV5` and `CF_BITMAP` from the DIB.
 - `platform/windows/print`: native printer selection and aspect-fit raster printing.
 - `platform/windows/autostart`: optional per-user `Run` startup entry, `StartupApproved` handling,
   and stored-path refresh for portable installs. The registry is its source of truth.

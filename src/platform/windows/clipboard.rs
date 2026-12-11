@@ -1,70 +1,110 @@
-//! Windows clipboard export using the color-managed `CF_DIBV5` format.
+//! Windows clipboard export.
+//!
+//! One clipboard session publishes, in order of preference:
+//!
+//! 1. `CF_DIB`: a bottom-up, 32-bit `BI_RGB` bitmap with opaque alpha (see
+//!    [`crate::dib`]). Every Windows app that accepts images reads it, and
+//!    Windows synthesizes `CF_DIBV5` and `CF_BITMAP` from it on request.
+//! 2. The registered `"PNG"` format: browsers, chat apps, Office, GIMP,
+//!    Photoshop, and Paint.NET prefer it because it is unambiguous.
+//!
+//! The PNG is encoded on a scoped worker thread while the DIB is built and
+//! handed to Windows, so it adds little to copy latency.
 
 #![allow(unsafe_code)]
 
-use std::{mem::size_of, ptr, slice, thread, time::Duration};
+use std::{slice, sync::OnceLock, thread, time::Duration};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use windows::{
-    core::Error as WindowsError,
+    core::{w, Error as WindowsError},
     Win32::{
         Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND},
-        Graphics::Gdi::{BITMAPV5HEADER, BI_BITFIELDS},
         System::{
-            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+            DataExchange::{
+                CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW,
+                SetClipboardData,
+            },
             Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
-            Ole::CF_DIBV5,
+            Ole::CF_DIB,
         },
     },
 };
 
-use crate::frame::Frame;
+use crate::{dib, encode::encode_clipboard_png, frame::Frame};
 
-const RGBA_CHANNELS: usize = 4;
 const OPEN_ATTEMPTS: usize = 10;
 const OPEN_RETRY_DELAY: Duration = Duration::from_millis(10);
-const LCS_SRGB: u32 = 0x7352_4742;
-const LCS_GM_IMAGES: u32 = 4;
+
+/// The registered clipboard format named "PNG", or `None` if registration failed.
+#[must_use]
+pub fn png_clipboard_format() -> Option<u32> {
+    static FORMAT: OnceLock<u32> = OnceLock::new();
+    // SAFETY: the argument is a static, null-terminated UTF-16 string.
+    let format = *FORMAT.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("PNG")) });
+    (format != 0).then_some(format)
+}
 
 /// Copies a frame to the Windows clipboard using a real Rustshot owner window.
 pub fn copy_to_clipboard_with_owner(frame: &Frame, owner: HWND) -> Result<()> {
     if owner.is_invalid() {
         bail!("clipboard owner window is invalid");
     }
-    let mut dib = create_dibv5(frame)?;
-    let _clipboard = ClipboardGuard::open(owner)?;
+    let png_format = png_clipboard_format();
 
-    // SAFETY: the guard proves that this thread currently has the clipboard open.
-    unsafe { EmptyClipboard() }.context("failed to empty the Windows clipboard")?;
+    thread::scope(|scope| {
+        let png_worker =
+            png_format.map(|format| (format, scope.spawn(|| encode_clipboard_png(frame))));
+        let mut dib = create_dib(frame)?;
 
-    let handle = dib
-        .handle
-        .context("clipboard DIB memory was released unexpectedly")?;
-    // SAFETY: `handle` is movable global memory containing a valid CF_DIBV5
-    // payload. On success Windows assumes ownership, and `release` prevents a
-    // second free from Rust.
-    unsafe { SetClipboardData(u32::from(CF_DIBV5.0), Some(HANDLE(handle.0))) }
-        .context("failed to place the screenshot on the Windows clipboard")?;
-    dib.release();
-    Ok(())
+        let _clipboard = ClipboardGuard::open(owner)?;
+        // SAFETY: the guard proves that this thread currently has the clipboard open.
+        unsafe { EmptyClipboard() }.context("failed to empty the Windows clipboard")?;
+
+        // SAFETY: the handle is movable global memory holding a packed CF_DIB.
+        // On success Windows owns it, and `release` prevents a second free.
+        unsafe { SetClipboardData(u32::from(CF_DIB.0), Some(HANDLE(dib.handle().0))) }
+            .context("failed to place the screenshot on the Windows clipboard")?;
+        dib.release();
+
+        // The PNG finishes encoding while Windows copies the DIB. It is an
+        // extra: if it cannot be produced, the DIB alone still pastes.
+        let Some((format, worker)) = png_worker else {
+            return Ok(());
+        };
+        let png = worker.join().ok().and_then(Result::ok).and_then(|bytes| {
+            global_memory_from(bytes.len(), |output| {
+                output.copy_from_slice(&bytes);
+                Ok(())
+            })
+            .ok()
+        });
+        if let Some(mut png) = png {
+            // SAFETY: as above, for movable global memory holding a PNG stream.
+            if unsafe { SetClipboardData(format, Some(HANDLE(png.handle().0))) }.is_ok() {
+                png.release();
+            }
+        }
+        Ok(())
+    })
 }
 
-fn create_dibv5(frame: &Frame) -> Result<OwnedGlobalMemory> {
-    let width =
-        i32::try_from(frame.width()).context("clipboard image width exceeds the DIB limit")?;
-    let height =
-        i32::try_from(frame.height()).context("clipboard image height exceeds the DIB limit")?;
-    let image_bytes = frame.rgba().len();
-    let image_size =
-        u32::try_from(image_bytes).context("clipboard image is too large for a DIB")?;
-    let header_size = size_of::<BITMAPV5HEADER>();
-    let allocation_size = header_size
-        .checked_add(image_bytes)
-        .context("clipboard allocation size overflow")?;
+fn create_dib(frame: &Frame) -> Result<OwnedGlobalMemory> {
+    let length = dib::packed_len(frame)?;
+    global_memory_from(length, |output| Ok(dib::write_packed(frame, output)?))
+}
 
-    // SAFETY: allocation size is checked and the returned handle is managed by
-    // `OwnedGlobalMemory` until Windows takes ownership.
-    let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, allocation_size) }
+/// Allocates movable global memory of `length` bytes and lets `fill` write it.
+fn global_memory_from(
+    length: usize,
+    fill: impl FnOnce(&mut [u8]) -> Result<()>,
+) -> Result<OwnedGlobalMemory> {
+    if length == 0 {
+        return Err(anyhow!("clipboard payload is empty"));
+    }
+    // SAFETY: the returned handle is managed by `OwnedGlobalMemory` until
+    // Windows takes ownership.
+    let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, length) }
         .context("failed to allocate clipboard memory")?;
     let memory = OwnedGlobalMemory::new(memory);
 
@@ -73,56 +113,14 @@ fn create_dibv5(frame: &Frame) -> Result<OwnedGlobalMemory> {
     if base.is_null() {
         return Err(WindowsError::from_thread()).context("failed to lock clipboard memory");
     }
-
-    let header = BITMAPV5HEADER {
-        bV5Size: u32::try_from(header_size).expect("BITMAPV5HEADER size always fits u32"),
-        bV5Width: width,
-        // A negative height makes the DIB top-down, matching Frame's row order.
-        bV5Height: -height,
-        bV5Planes: 1,
-        bV5BitCount: 32,
-        bV5Compression: BI_BITFIELDS,
-        bV5SizeImage: image_size,
-        bV5RedMask: 0x00ff_0000,
-        bV5GreenMask: 0x0000_ff00,
-        bV5BlueMask: 0x0000_00ff,
-        bV5AlphaMask: 0xff00_0000,
-        bV5CSType: LCS_SRGB,
-        bV5Intent: LCS_GM_IMAGES,
-        ..Default::default()
-    };
-
-    // SAFETY: `base` addresses `allocation_size` writable bytes. The header and
-    // following pixel slice are non-overlapping and exactly fill that allocation.
-    unsafe {
-        ptr::write(base.cast::<BITMAPV5HEADER>(), header);
-        let output = slice::from_raw_parts_mut(base.add(header_size), image_bytes);
-        rgba_to_bgra(frame.rgba(), output)?;
-    }
-
+    // SAFETY: `base` addresses at least `length` writable bytes while locked,
+    // and nothing else aliases the fresh allocation.
+    let result = fill(unsafe { slice::from_raw_parts_mut(base, length) });
     // GlobalUnlock reports zero both for a successful final unlock and for an
     // error, so the windows-rs Result is intentionally ignored here.
     // SAFETY: this balances the successful `GlobalLock` above.
     let _ = unsafe { GlobalUnlock(memory.handle()) };
-    Ok(memory)
-}
-
-/// Always writes opaque alpha: apps that honor the DIB alpha mask would
-/// otherwise paste a zero-alpha capture as a transparent image.
-fn rgba_to_bgra(source: &[u8], destination: &mut [u8]) -> Result<()> {
-    if source.len() != destination.len() || !source.len().is_multiple_of(RGBA_CHANNELS) {
-        bail!("invalid RGBA clipboard buffer length");
-    }
-
-    for (rgba, bgra) in source
-        .as_chunks::<RGBA_CHANNELS>()
-        .0
-        .iter()
-        .zip(destination.as_chunks_mut::<RGBA_CHANNELS>().0.iter_mut())
-    {
-        bgra.copy_from_slice(&[rgba[2], rgba[1], rgba[0], u8::MAX]);
-    }
-    Ok(())
+    result.map(|()| memory)
 }
 
 struct ClipboardGuard;
@@ -190,16 +188,17 @@ mod tests {
     use crate::frame::PhysicalPoint;
 
     #[test]
-    fn converts_rgba_to_opaque_bgra() {
-        let mut output = [0_u8; 8];
-        rgba_to_bgra(&[10, 20, 30, 0, 50, 60, 70, 40], &mut output).unwrap();
-        assert_eq!(output, [30, 20, 10, 255, 70, 60, 50, 255]);
-    }
-
-    #[test]
     fn rejects_a_null_owner_without_touching_the_clipboard() {
         let frame = Frame::new(PhysicalPoint::default(), 1, 1, vec![0, 0, 0, 255]).unwrap();
         let error = copy_to_clipboard_with_owner(&frame, HWND::default()).unwrap_err();
         assert!(error.to_string().contains("owner window is invalid"));
+    }
+
+    #[test]
+    fn registers_the_png_format() {
+        let format = png_clipboard_format().expect("PNG format should register");
+        // Registered formats live in 0xC000..=0xFFFF.
+        assert!(format >= 0xC000);
+        assert_eq!(png_clipboard_format(), Some(format));
     }
 }
