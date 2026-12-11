@@ -32,6 +32,9 @@ internal Rust library crate.
 - The product name is spelled **RustShot** in all dialogs, menus, and messages.
 - Saving a PNG is faster: about 2.2x at the default setting and 2.6x at the fast setting on a
   3840x2160 screenshot, with files about 6-8% smaller.
+- Release builds use fat link-time optimization and speed-optimized code generation. Annotation
+  flattening is about 3x faster, JPEG encoding about 2x, and PNG encoding up to 2.5x, for a ~3%
+  larger executable.
 
 ### Fixed
 
@@ -43,9 +46,6 @@ internal Rust library crate.
   `BI_BITFIELDS` bitmap could paste flipped, shifted, or transparent in some apps.
 - Saved PNGs now include an sRGB color tag and are stored as plain RGB when the image has no
   transparency, which is smaller and supported by every viewer.
-- Release builds use fat link-time optimization and speed-optimized code generation. Copy, save,
-  and annotation flattening are about twice as fast (PNG "Fast" about 7x) for a ~3% larger
-  executable.
 
 ## [1.0.1] - 2026-11-06
 
