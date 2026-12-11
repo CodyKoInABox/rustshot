@@ -7,9 +7,9 @@
 #![allow(unsafe_code)]
 
 use rustshot::{
-    frame::{Frame, PhysicalPoint},
+    frame::{Frame, PhysicalPoint, PhysicalRect},
     platform::windows::{
-        capture::{capture_cursor_monitor, capture_virtual_desktop},
+        capture::{capture_cursor_monitor, capture_region, capture_virtual_desktop},
         clipboard::{
             copy_to_clipboard, drop_effect_clipboard_format, png_clipboard_format,
             temp_capture_directory, CopyOptions,
@@ -51,6 +51,19 @@ fn virtual_desktop_capture_returns_a_nonempty_valid_frame() {
         frame.rgba().len(),
         frame.width() as usize * frame.height() as usize * 4
     );
+}
+
+#[test]
+#[ignore = "requires an unlocked interactive Windows desktop"]
+fn region_capture_matches_the_requested_rectangle_and_rejects_off_screen_ones() {
+    let desktop = capture_virtual_desktop().expect("virtual desktop capture should succeed");
+    let region = PhysicalRect::new(desktop.bounds().origin(), 64, 48).expect("valid region");
+    let frame = capture_region(region, false).expect("region capture should succeed");
+    assert_eq!((frame.width(), frame.height()), (64, 48));
+    assert_eq!(frame.bounds(), region);
+
+    let far = PhysicalRect::new(PhysicalPoint::new(i32::MAX / 2, 0), 10, 10).expect("valid region");
+    assert!(capture_region(far, false).is_err());
 }
 
 /// Reads one clipboard format as bytes. The clipboard must be open.
