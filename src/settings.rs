@@ -2481,7 +2481,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn pin_clipboard_shortcut_round_trips_and_can_be_cleared() {
         let mut values = SettingsValues::from_config(&Config::default());
         assert_eq!(values.pin_shortcut, "");
