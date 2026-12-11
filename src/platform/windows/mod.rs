@@ -5,6 +5,7 @@ pub mod balloon;
 pub mod capture;
 pub mod clipboard;
 pub mod clock;
+pub mod pin;
 pub mod print;
 pub mod theme;
 pub mod windows_list;
