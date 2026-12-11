@@ -26,6 +26,11 @@ internal Rust library crate.
   to the executable (1.3%).
 
 ### Performance
+- **Faster repaints of zoomed pins.** Once the wheel rests, a zoomed pin keeps the smoothed image it
+  drew, so later repaints (for example when a window that covered the pin moves away) just copy it
+  instead of smoothing the image again. The copy is dropped when the zoom changes, and skipped
+  above 64 MiB, where the pin smooths on every repaint as before.
+
 - Smaller executable: the tray menu labels are now set in one loop, the language setting is
   read and written by hand instead of with serde derives, and placeholder filling is simpler.
   No behavior change.
