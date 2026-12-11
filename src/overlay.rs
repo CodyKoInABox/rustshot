@@ -37,6 +37,8 @@ const TOOLBAR_BUTTONS: usize = 21;
 const TOOLBAR_COLUMNS: usize = 11;
 const DEFAULT_BUTTON_SIZE: i32 = 38;
 const MIN_BUTTON_SIZE: i32 = 24;
+/// Narrower buttons skip the corner shortcut letter instead of crowding the icon.
+const MIN_LETTER_BUTTON_SIZE: i32 = 32;
 /// Overlay background brightness outside the selection, in percent.
 const DIM_BRIGHTNESS: u8 = 42;
 
@@ -1813,6 +1815,20 @@ impl ToolbarButton {
         }
     }
 
+    /// The single-key shortcut shown as a small letter in the button's corner.
+    fn shortcut_letter(self) -> Option<char> {
+        match self {
+            Self::Color => Some('K'),
+            Self::Save => Some('S'),
+            Self::Copy => Some('C'),
+            Self::Print => Some('O'),
+            _ => self
+                .tool()
+                .and_then(|tool| tool.shortcut().chars().next())
+                .map(|letter| letter.to_ascii_uppercase()),
+        }
+    }
+
     /// Buttons that begin a new group get a thin divider on their left edge.
     const fn starts_group(self) -> bool {
         matches!(self, Self::Undo | Self::Color | Self::Save)
@@ -2348,6 +2364,19 @@ fn draw_toolbar(
             layout.button_size,
             editor,
         );
+        if let Some(letter) = button.shortcut_letter() {
+            let color = if selected { 0x00_c6dcff } else { 0x00_8f98ad };
+            draw_corner_letter(
+                buffer,
+                width,
+                height,
+                letter,
+                x,
+                y,
+                layout.button_size,
+                color,
+            );
+        }
         if button.starts_group() {
             fill_rect(
                 buffer,
@@ -2361,6 +2390,39 @@ fn draw_toolbar(
             );
         }
     }
+}
+
+/// Draws a tiny shortcut letter in the bottom-right corner of a toolbar button.
+///
+/// The bitmap font is 5x7 pixels, which stays legible at 100% scaling; it grows
+/// in whole pixels with the button. Buttons too small for it go without.
+#[allow(clippy::too_many_arguments)]
+fn draw_corner_letter(
+    buffer: &mut [u32],
+    width: u32,
+    height: u32,
+    letter: char,
+    x: i32,
+    y: i32,
+    button_size: i32,
+    color: u32,
+) {
+    if button_size < MIN_LETTER_BUTTON_SIZE {
+        return;
+    }
+    let glyph = ((button_size * 2 + DEFAULT_BUTTON_SIZE) / (DEFAULT_BUTTON_SIZE * 2)).clamp(1, 3);
+    let mut storage = [0_u8; 4];
+    let text: &str = letter.encode_utf8(&mut storage);
+    draw_text(
+        buffer,
+        width,
+        height,
+        x + button_size - 5 * glyph - 3 * glyph,
+        y + button_size - 7 * glyph - 3 * glyph,
+        text,
+        color,
+        glyph,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3596,6 +3658,24 @@ fn glyph(character: char) -> [u8; 7] {
         '7' => [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
         '8' => [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
         '9' => [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x01, 0x0e],
+        'A' => [0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
+        'B' => [0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e],
+        'C' => [0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e],
+        'D' => [0x1e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1e],
+        'E' => [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f],
+        'G' => [0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f],
+        'H' => [0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
+        'I' => [0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f],
+        'M' => [0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'O' => [0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
+        'P' => [0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10],
+        'Q' => [0x0e, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0d],
+        'R' => [0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11],
+        'S' => [0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e],
+        'T' => [0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0a, 0x04],
         'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
         'Y' => [0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04],
         'X' => [0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11],
@@ -3805,6 +3885,37 @@ mod tests {
             y + height <= 1080 && y > 900,
             "otherwise it stays at the bottom"
         );
+    }
+
+    #[test]
+    fn every_shortcut_letter_has_a_glyph_and_matches_its_tooltip() {
+        for button in ToolbarButton::ALL {
+            let Some(letter) = button.shortcut_letter() else {
+                continue;
+            };
+            assert!(glyph(letter).iter().any(|row| *row != 0), "{letter}");
+            assert!(
+                button.tooltip().contains(&format!("({letter}"))
+                    || button.tooltip().contains(&format!("or {letter}")),
+                "{button:?} tooltip {:?} should name its shortcut {letter}",
+                button.tooltip()
+            );
+        }
+    }
+
+    #[test]
+    fn corner_letters_stay_inside_their_button_and_skip_tiny_buttons() {
+        let mut buffer = vec![0_u32; 48 * 48];
+        draw_corner_letter(&mut buffer, 48, 48, 'P', 4, 4, 38, 0xffffff);
+        let painted: Vec<usize> = (0..48 * 48).filter(|index| buffer[*index] != 0).collect();
+        assert!(!painted.is_empty());
+        assert!(painted.iter().all(|index| {
+            let (px, py) = (index % 48, index / 48);
+            (4..42).contains(&px) && (4..42).contains(&py)
+        }));
+        let mut small = vec![0_u32; 48 * 48];
+        draw_corner_letter(&mut small, 48, 48, 'P', 4, 4, 24, 0xffffff);
+        assert!(small.iter().all(|pixel| *pixel == 0));
     }
 
     #[test]
