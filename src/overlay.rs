@@ -10,6 +10,7 @@ use rustshot::{
     },
     config::{EditorTool, RgbColor},
     frame::{Frame, PhysicalPoint, PhysicalRect},
+    raster,
 };
 use softbuffer::{Context, Surface};
 use windows::Win32::{
@@ -36,6 +37,10 @@ const TOOLBAR_BUTTONS: usize = 21;
 const TOOLBAR_COLUMNS: usize = 11;
 const DEFAULT_BUTTON_SIZE: i32 = 38;
 const MIN_BUTTON_SIZE: i32 = 24;
+/// Overlay background brightness outside the selection, in percent.
+const DIM_BRIGHTNESS: u8 = 42;
+const DIMENSION_LABEL_WIDTH: i32 = 82;
+const DIMENSION_LABEL_HEIGHT: i32 = 20;
 
 const PALETTE: [Color; 6] = [
     Color::rgba(255, 64, 64, 255),
@@ -67,6 +72,18 @@ pub enum OverlayOutcome {
     Error(String),
 }
 
+/// What the persistent presentation buffer holds after the previous draw.
+///
+/// Softbuffer keeps the Windows DIB between presents, so the selection phase
+/// only repaints the area that changed since the last frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BufferState {
+    /// Unknown contents: the next draw repaints everything.
+    Unknown,
+    /// The dimmed source, plus selection decorations inside this rectangle.
+    Selection(Option<raster::Rect>),
+}
+
 /// Owns the temporary screen-sized window and one active edit session.
 pub struct Overlay {
     window: Rc<Window>,
@@ -81,6 +98,10 @@ pub struct Overlay {
     preferences: EditorPreferences,
     finish_after_selection: bool,
     hovered_button: Option<ToolbarButton>,
+    buffer_state: BufferState,
+    /// Set when only a selection-phase pointer move requested the redraw, so
+    /// presenting just the changed area is enough.
+    damage_only: bool,
 }
 
 impl Overlay {
@@ -132,6 +153,8 @@ impl Overlay {
             preferences,
             finish_after_selection,
             hovered_button: None,
+            buffer_state: BufferState::Unknown,
+            damage_only: false,
         })
     }
 
@@ -171,6 +194,7 @@ impl Overlay {
         match event {
             WindowEvent::CloseRequested => OverlayOutcome::Cancel,
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.buffer_state = BufferState::Unknown;
                 self.window.request_redraw();
                 OverlayOutcome::None
             }
@@ -203,6 +227,7 @@ impl Overlay {
                 };
                 let changed = interaction_changed || previous_hover != self.hovered_button;
                 if changed {
+                    self.damage_only = self.editor.is_none();
                     self.window.request_redraw();
                 }
                 OverlayOutcome::None
@@ -737,13 +762,26 @@ impl Overlay {
             .surface
             .buffer_mut()
             .map_err(|error| anyhow::anyhow!("could not access the overlay buffer: {error}"))?;
-        draw_source_dimmed(&mut buffer, &self.source, 42);
+        let damage_only = std::mem::take(&mut self.damage_only);
+        let previous = if buffer.age() == 0 {
+            BufferState::Unknown
+        } else {
+            self.buffer_state
+        };
 
         if let Some(editor) = &self.editor {
+            self.buffer_state = BufferState::Unknown;
             let selection = editor
                 .crop_gesture
                 .as_ref()
                 .map_or(editor.selection, |gesture| gesture.preview);
+            // The committed frame overwrites its own area, so only dim around it.
+            let covered = if editor.crop_gesture.is_none() {
+                presentation_area(editor, width, height)
+            } else {
+                None
+            };
+            draw_dimmed_background(&mut buffer, &self.source, covered);
             if editor.crop_gesture.is_some() {
                 blit_region_undimmed(&mut buffer, &self.source, selection);
             }
@@ -800,12 +838,24 @@ impl Overlay {
             if let Some(button) = self.hovered_button {
                 draw_tooltip(&mut buffer, width, height, layout, button, button.tooltip());
             }
-        } else if let (Some(anchor), Some(cursor)) = (self.selection_anchor, self.selection_cursor)
-        {
-            if let Some(selection) = PixelRect::between(anchor, cursor) {
-                blit_region_undimmed(&mut buffer, &self.source, selection);
-                draw_border(&mut buffer, width, height, selection, 0x00ffffff);
-                draw_dimensions(&mut buffer, width, height, selection);
+        } else {
+            let selection = self
+                .selection_anchor
+                .zip(self.selection_cursor)
+                .and_then(|(anchor, cursor)| PixelRect::between(anchor, cursor));
+            let content = draw_selection_phase(&mut buffer, &self.source, selection, previous);
+            self.buffer_state = BufferState::Selection(content);
+            if let (true, BufferState::Selection(before)) = (damage_only, previous) {
+                let damage: Vec<softbuffer::Rect> = match (before, content) {
+                    (Some(a), Some(b)) => vec![a.union(b)],
+                    (one, other) => one.or(other).into_iter().collect(),
+                }
+                .into_iter()
+                .filter_map(softbuffer_rect)
+                .collect();
+                return buffer
+                    .present_with_damage(&damage)
+                    .map_err(|error| anyhow::anyhow!("could not present the overlay: {error}"));
             }
         }
 
@@ -1852,34 +1902,102 @@ fn character_is(key: &Key, expected: &str) -> bool {
     matches!(key, Key::Character(value) if value.eq_ignore_ascii_case(expected))
 }
 
-fn draw_source_dimmed(buffer: &mut [u32], source: &Frame, brightness: u8) {
-    for (destination, pixel) in buffer.iter_mut().zip(source.rgba().as_chunks::<4>().0) {
-        let red = u32::from(pixel[0]) * u32::from(brightness) / 100;
-        let green = u32::from(pixel[1]) * u32::from(brightness) / 100;
-        let blue = u32::from(pixel[2]) * u32::from(brightness) / 100;
-        *destination = (red << 16) | (green << 8) | blue;
+fn source_area(source: &Frame) -> (usize, usize) {
+    (
+        usize::try_from(source.width()).unwrap_or_default(),
+        usize::try_from(source.height()).unwrap_or_default(),
+    )
+}
+
+fn pixel_rect_area(rect: PixelRect, width: usize, height: usize) -> Option<raster::Rect> {
+    raster::Rect::from_edges_clipped(
+        i64::from(rect.x),
+        i64::from(rect.y),
+        i64::from(rect.right()),
+        i64::from(rect.bottom()),
+        width,
+        height,
+    )
+}
+
+/// Dims the whole captured monitor into `buffer`, leaving `skip` untouched.
+fn draw_dimmed_background(buffer: &mut [u32], source: &Frame, skip: Option<raster::Rect>) {
+    let (width, height) = source_area(source);
+    raster::dim_rgba_except(buffer, source.rgba(), width, height, skip, DIM_BRIGHTNESS);
+}
+
+/// The buffer area `blit_frame` overwrites with the editor's presentation frame.
+fn presentation_area(editor: &Editor, width: u32, height: u32) -> Option<raster::Rect> {
+    let frame = editor.presentation_frame();
+    let x = i64::from(editor.selection.x.max(0));
+    let y = i64::from(editor.selection.y.max(0));
+    raster::Rect::from_edges_clipped(
+        x,
+        y,
+        x + i64::from(frame.width()),
+        y + i64::from(frame.height()),
+        usize::try_from(width).unwrap_or_default(),
+        usize::try_from(height).unwrap_or_default(),
+    )
+}
+
+/// Renders the selection phase incrementally.
+///
+/// `previous` describes what the buffer already holds. Only the previous
+/// decoration area is restored to the dimmed source before the new selection
+/// is drawn. Returns the area that now differs from the dimmed background.
+fn draw_selection_phase(
+    buffer: &mut [u32],
+    source: &Frame,
+    selection: Option<PixelRect>,
+    previous: BufferState,
+) -> Option<raster::Rect> {
+    let (width, height) = source_area(source);
+    match previous {
+        BufferState::Unknown => draw_dimmed_background(buffer, source, None),
+        BufferState::Selection(Some(area)) => {
+            raster::dim_rgba_rect(buffer, source.rgba(), width, area, DIM_BRIGHTNESS);
+        }
+        BufferState::Selection(None) => {}
+    }
+    let selection = selection?;
+    blit_region_undimmed(buffer, source, selection);
+    draw_border(
+        buffer,
+        source.width(),
+        source.height(),
+        selection,
+        0x00ffffff,
+    );
+    draw_dimensions(buffer, source.width(), source.height(), selection);
+    let (label_x, label_y) = dimension_label_origin(selection);
+    let label = raster::Rect::from_edges_clipped(
+        i64::from(label_x),
+        i64::from(label_y),
+        i64::from(label_x) + i64::from(DIMENSION_LABEL_WIDTH),
+        i64::from(label_y) + i64::from(DIMENSION_LABEL_HEIGHT),
+        width,
+        height,
+    );
+    match (pixel_rect_area(selection, width, height), label) {
+        (Some(selection), Some(label)) => Some(selection.union(label)),
+        (one, other) => one.or(other),
     }
 }
 
-fn blit_region_undimmed(buffer: &mut [u32], source: &Frame, region: PixelRect) {
-    let source_width = usize::try_from(source.width()).unwrap_or_default();
-    let x_start = usize::try_from(region.x.max(0)).unwrap_or_default();
-    let y_start = usize::try_from(region.y.max(0)).unwrap_or_default();
-    let x_end = usize::try_from(region.right().max(0))
-        .unwrap_or_default()
-        .min(source_width);
-    let y_end = usize::try_from(region.bottom().max(0))
-        .unwrap_or_default()
-        .min(usize::try_from(source.height()).unwrap_or_default());
+fn softbuffer_rect(rect: raster::Rect) -> Option<softbuffer::Rect> {
+    Some(softbuffer::Rect {
+        x: u32::try_from(rect.x).ok()?,
+        y: u32::try_from(rect.y).ok()?,
+        width: NonZeroU32::new(u32::try_from(rect.width).ok()?)?,
+        height: NonZeroU32::new(u32::try_from(rect.height).ok()?)?,
+    })
+}
 
-    for y in y_start..y_end {
-        for x in x_start..x_end {
-            let index = y * source_width + x;
-            let offset = index * 4;
-            let pixel = &source.rgba()[offset..offset + 4];
-            buffer[index] =
-                (u32::from(pixel[0]) << 16) | (u32::from(pixel[1]) << 8) | u32::from(pixel[2]);
-        }
+fn blit_region_undimmed(buffer: &mut [u32], source: &Frame, region: PixelRect) {
+    let (width, height) = source_area(source);
+    if let Some(area) = pixel_rect_area(region, width, height) {
+        raster::copy_rgba_rect(buffer, source.rgba(), width, area);
     }
 }
 
@@ -1891,25 +2009,17 @@ fn blit_frame(
     target_x: i32,
     target_y: i32,
 ) {
-    let target_width = usize::try_from(target_width).unwrap_or_default();
-    let target_height = usize::try_from(target_height).unwrap_or_default();
-    let source_width = usize::try_from(source.width()).unwrap_or_default();
-    let source_height = usize::try_from(source.height()).unwrap_or_default();
-    let target_x = usize::try_from(target_x.max(0)).unwrap_or_default();
-    let target_y = usize::try_from(target_y.max(0)).unwrap_or_default();
-
-    let copy_width = source_width.min(target_width.saturating_sub(target_x));
-    let copy_height = source_height.min(target_height.saturating_sub(target_y));
-    for row in 0..copy_height {
-        for column in 0..copy_width {
-            let source_index = row * source_width + column;
-            let destination_index = (target_y + row) * target_width + target_x + column;
-            let offset = source_index * 4;
-            let pixel = &source.rgba()[offset..offset + 4];
-            buffer[destination_index] =
-                (u32::from(pixel[0]) << 16) | (u32::from(pixel[1]) << 8) | u32::from(pixel[2]);
-        }
-    }
+    let (source_width, source_height) = source_area(source);
+    raster::blit_rgba(
+        buffer,
+        usize::try_from(target_width).unwrap_or_default(),
+        usize::try_from(target_height).unwrap_or_default(),
+        source.rgba(),
+        source_width,
+        source_height,
+        usize::try_from(target_x.max(0)).unwrap_or_default(),
+        usize::try_from(target_y.max(0)).unwrap_or_default(),
+    );
 }
 
 fn draw_border(buffer: &mut [u32], width: u32, height: u32, rect: PixelRect, color: u32) {
@@ -1923,19 +2033,25 @@ fn draw_border(buffer: &mut [u32], width: u32, height: u32, rect: PixelRect, col
     draw_line(buffer, width, height, left, bottom, left, top, color, 1);
 }
 
+fn dimension_label_origin(rect: PixelRect) -> (i32, i32) {
+    let x = rect
+        .right()
+        .saturating_sub(DIMENSION_LABEL_WIDTH)
+        .max(rect.x)
+        .max(0);
+    (x, rect.y.max(0))
+}
+
 fn draw_dimensions(buffer: &mut [u32], width: u32, height: u32, rect: PixelRect) {
-    let label_width = 82;
-    let label_height = 20;
-    let x = rect.right().saturating_sub(label_width).max(rect.x).max(0);
-    let y = rect.y.max(0);
+    let (x, y) = dimension_label_origin(rect);
     fill_rect(
         buffer,
         width,
         height,
         x,
         y,
-        label_width,
-        label_height,
+        DIMENSION_LABEL_WIDTH,
+        DIMENSION_LABEL_HEIGHT,
         0x00_15171d,
     );
     let text = format!("{}x{}", rect.width, rect.height);
@@ -3206,6 +3322,117 @@ mod tests {
             manipulation_base: None,
             committed_preview: None,
         }
+    }
+
+    fn noisy_frame(width: u32, height: u32) -> Frame {
+        let mut state = 0x1234_5678_u32;
+        let rgba = (0..width * height * 4)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state.to_le_bytes()[1]
+            })
+            .collect();
+        Frame::new(PhysicalPoint::new(0, 0), width, height, rgba).expect("valid frame")
+    }
+
+    /// The previous full-screen dim, used as the reference for overlay output.
+    fn reference_dimmed(source: &Frame) -> Vec<u32> {
+        source
+            .rgba()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| {
+                let channel = |value: u8| u32::from(value) * u32::from(DIM_BRIGHTNESS) / 100;
+                (channel(pixel[0]) << 16) | (channel(pixel[1]) << 8) | channel(pixel[2])
+            })
+            .collect()
+    }
+
+    /// The previous selection frame: dim everything, then decorate.
+    fn reference_selection_frame(source: &Frame, selection: Option<PixelRect>) -> Vec<u32> {
+        let mut buffer = reference_dimmed(source);
+        if let Some(selection) = selection {
+            let width = usize::try_from(source.width()).unwrap();
+            for y in selection.y..selection.bottom() {
+                for x in selection.x..selection.right() {
+                    let index = usize::try_from(y).unwrap() * width + usize::try_from(x).unwrap();
+                    let pixel = &source.rgba()[index * 4..index * 4 + 4];
+                    buffer[index] = (u32::from(pixel[0]) << 16)
+                        | (u32::from(pixel[1]) << 8)
+                        | u32::from(pixel[2]);
+                }
+            }
+            draw_border(
+                &mut buffer,
+                source.width(),
+                source.height(),
+                selection,
+                0x00ffffff,
+            );
+            draw_dimensions(&mut buffer, source.width(), source.height(), selection);
+        }
+        buffer
+    }
+
+    #[test]
+    fn incremental_selection_frames_match_full_repaints() {
+        let source = noisy_frame(97, 61);
+        let corners = [
+            ((10, 10), (40, 30)),
+            ((10, 10), (12, 11)),
+            ((96, 60), (97, 61)),
+            ((0, 0), (97, 61)),
+            ((50, 5), (20, 58)),
+            ((0, 59), (90, 61)),
+            ((60, 2), (61, 3)),
+        ];
+        let mut buffer = vec![0xdead_beef; 97 * 61];
+        let mut state = BufferState::Unknown;
+        for step in 0..corners.len() * 2 {
+            let selection = (step % 5 != 4).then(|| {
+                let ((x0, y0), (x1, y1)) = corners[step % corners.len()];
+                PixelRect::between(PixelPoint { x: x0, y: y0 }, PixelPoint { x: x1, y: y1 })
+                    .expect("non-empty selection")
+            });
+            let content = draw_selection_phase(&mut buffer, &source, selection, state);
+            state = BufferState::Selection(content);
+            assert_eq!(
+                buffer,
+                reference_selection_frame(&source, selection),
+                "step {step}"
+            );
+        }
+    }
+
+    #[test]
+    fn editor_background_skips_only_the_overwritten_presentation_area() {
+        let source = noisy_frame(40, 30);
+        let mut editor = test_editor();
+        editor.selection = PixelRect {
+            x: 35,
+            y: 26,
+            width: 8,
+            height: 8,
+        };
+        let covered = presentation_area(&editor, 40, 30);
+        assert_eq!(
+            covered,
+            Some(raster::Rect {
+                x: 35,
+                y: 26,
+                width: 5,
+                height: 4
+            })
+        );
+        let mut expected = reference_dimmed(&source);
+        blit_frame(&mut expected, 40, 30, editor.presentation_frame(), 35, 26);
+        let mut actual = vec![0xdead_beef; 40 * 30];
+        draw_dimmed_background(&mut actual, &source, covered);
+        blit_frame(&mut actual, 40, 30, editor.presentation_frame(), 35, 26);
+        assert_eq!(actual, expected);
     }
 
     fn line_gesture(tool: Tool, style: StrokeStyle) -> Gesture {
