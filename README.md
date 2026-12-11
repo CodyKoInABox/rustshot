@@ -50,7 +50,8 @@ RustShot starts in the system tray. The default shortcuts are:
 | `Ctrl+Shift+F10` | Select and edit a region |
 | `Ctrl+Shift+F11` | Capture and save the current monitor |
 
-The tray menu provides capture commands, the screenshots folder, settings, diagnostics, and quit.
+The tray menu provides capture commands, the screenshots folder, settings, launch at Windows
+startup, diagnostics, and quit.
 Shortcuts, output format, monitor scope, cursor capture, automatic copy, and automatic save are all
 configurable from **Settings**.
 
@@ -91,8 +92,22 @@ Supported settings include:
 - optional cursor inclusion;
 - PNG compression and JPEG quality;
 - automatic region copy and save;
+- launch at Windows startup (off by default);
 - autosave destination; and
 - last-used editor tool, color, and stroke width.
+
+### Launch at Windows startup
+
+**Launch at Windows startup** is off by default. Turn it on with the checkbox in **Settings** or
+the checkable **Launch at Windows startup** item in the tray menu. RustShot adds a per-user entry
+under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` that starts the current executable
+with `--autostart`, so it opens silently in the tray. No administrator rights are needed, and it
+works with the portable ZIP.
+
+The registry is the only place this option is stored. If you move the portable executable while the
+option is on, RustShot updates the stored path the next time it starts. If you disable RustShot in
+Task Manager's **Startup apps** tab or in **Settings > Apps > Startup**, RustShot shows the option
+as off and does not turn it back on. Turning it on again from RustShot re-enables it.
 
 The **Create diagnostic report** tray command produces a reviewable text report containing version,
 architecture, relevant settings, paths, and recent errors.
