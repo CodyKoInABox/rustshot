@@ -83,7 +83,11 @@ Shortcuts, output format, monitor scope, cursor capture, automatic copy, and aut
 configurable from **Settings**, which is grouped into General, Keyboard shortcuts, Capture, and
 Saving and image quality. It follows the Windows message font and scales with display DPI, and
 works from the keyboard: Tab moves between controls, underlined letters are Alt shortcuts, Enter
-saves, and Esc cancels.
+saves, and Esc cancels. Focus rectangles and the underlined letters are always shown, each field is
+named by the label before it, and hovering the Reset, Clear and Browse buttons says what they do.
+Settings and the tray menu follow the Windows app theme (dark or light) and change live when
+you switch it; **Color theme** in Settings can force light or dark. In a high-contrast theme
+RustShot uses the system colours.
 
 ## Region editor
 
@@ -125,6 +129,8 @@ Supported settings include:
 - PNG compression and JPEG quality;
 - automatic region copy and save;
 - window snapping in the region selector (on by default);
+- the colour theme of Settings and the tray menu: follow Windows (default), light, or dark (`theme` in
+  `config.toml`);
 - letting the region selector cover all displays so one selection can span monitors (off by default);
 - optionally copying screenshots as a file too (a checkbox in Settings, `clipboard_include_file` in
   `config.toml`, off by default);

@@ -19,32 +19,44 @@ use anyhow::{bail, Context as _, Result};
 use rfd::FileDialog;
 use rustshot::config::{
     Config, ConfigValidationError, MonitorScope, PngCompression, ScreenshotFormat, Shortcut,
-    ShortcutBinding, TrayLeftClick, CURRENT_CONFIG_VERSION,
+    ShortcutBinding, ThemeMode, TrayLeftClick, CURRENT_CONFIG_VERSION,
 };
 use rustshot::layout::{Cell, EditStyle, Group, Kind, Row, Section, Spec, Width, COLUMN_GAP};
-use rustshot::platform::windows::autostart;
+use rustshot::platform::windows::{
+    autostart,
+    theme::{self, DialogTheme},
+};
 use windows::{
-    core::{Error as WindowsError, PCWSTR},
+    core::{w, Error as WindowsError, PCWSTR, PWSTR},
     Win32::{
-        Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Gdi::{
             GetSysColorBrush, SetBkMode, SetTextColor, COLOR_3DFACE, HDC, TRANSPARENT,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Controls::{CheckDlgButton, IsDlgButtonChecked, BST_CHECKED, BST_UNCHECKED, EM_SETSEL},
+            Accessibility::NotifyWinEvent,
+            Controls::{
+                CheckDlgButton, IsDlgButtonChecked, BST_CHECKED, BST_UNCHECKED, EM_SETSEL,
+                TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTS_ALWAYSTIP,
+                TTS_NOPREFIX, TTTOOLINFOW,
+            },
             Input::KeyboardAndMouse::{EnableWindow, GetFocus, GetKeyState, SetFocus},
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
-                DialogBoxIndirectParamW, EndDialog, GetDlgItem, GetWindowLongPtrW,
+                CreateWindowExW, DialogBoxIndirectParamW, EndDialog, GetDlgItem, GetWindowLongPtrW,
                 GetWindowTextLengthW, GetWindowTextW, MessageBoxW, PostMessageW,
                 SendDlgItemMessageW, SendMessageW, SetDlgItemTextW, SetForegroundWindow,
                 SetWindowLongPtrW, ShowWindow, CBN_SELCHANGE, CB_ADDSTRING, CB_GETCURSEL,
-                CB_SETCURSEL, DLGC_WANTALLKEYS, GWLP_USERDATA, IDYES, MB_DEFBUTTON2, MB_ICONERROR,
-                MB_ICONWARNING, MB_OK, MB_YESNO, SW_RESTORE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND,
-                WM_CTLCOLORSTATIC, WM_GETDLGCODE, WM_INITDIALOG, WM_KEYDOWN, WM_KEYUP,
-                WM_KILLFOCUS, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETFOCUS, WM_SYSCHAR, WM_SYSKEYDOWN,
-                WM_SYSKEYUP, WM_VSCROLL,
+                CB_SETCURSEL, CHILDID_SELF, CW_USEDEFAULT, DLGC_WANTALLKEYS,
+                EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_VALUECHANGE, GWLP_USERDATA, IDYES,
+                MB_DEFBUTTON2, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO, OBJID_CLIENT,
+                SW_RESTORE, WINDOW_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLORDLG,
+                WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_GETDLGCODE,
+                WM_INITDIALOG, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_MOUSEWHEEL, WM_NCDESTROY,
+                WM_SETFOCUS, WM_SETTINGCHANGE, WM_SYSCHAR, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN,
+                WM_SYSKEYUP, WM_THEMECHANGED, WM_UPDATEUISTATE, WM_VSCROLL, WS_EX_TOPMOST,
+                WS_POPUP,
             },
         },
     },
@@ -84,9 +96,10 @@ const IDC_SNAP_TO_WINDOWS: i32 = 1023;
 const IDC_REPEAT_SHORTCUT: i32 = 1024;
 const IDC_REPEAT_CLEAR: i32 = 1025;
 const IDC_REGION_ALL_DISPLAYS: i32 = 1026;
+const IDC_THEME: i32 = 1027;
 const BN_CLICKED_CODE: u32 = 0;
 const FOCUS_NOTIFICATIONS: [u32; 3] = [3, 6, 0x100];
-const WARNING_COLOR: COLORREF = COLORREF(0x0020_20b0);
+const SPI_SETHIGHCONTRAST: usize = 0x0043;
 const SHORTCUT_HELP: &str = "Press the key combination you want, then release it, for example Ctrl+Shift+Backspace. Press Tab to move on.";
 const PNG_HELP: &str = "PNG is lossless; compression only changes speed and file size.";
 const JPEG_HELP: &str = "JPEG files are smaller but lossy. A higher quality gives larger files.";
@@ -159,7 +172,7 @@ const VK_OEM_6: u32 = 0xdd;
 const VK_OEM_7: u32 = 0xde;
 const VK_PLAY: u32 = 0xfa;
 
-const INTERACTIVE_CONTROLS: [i32; 22] = [
+const INTERACTIVE_CONTROLS: [i32; 23] = [
     IDC_FULLSCREEN_SHORTCUT,
     IDC_FULLSCREEN_RESET,
     IDC_REGION_SHORTCUT,
@@ -180,6 +193,7 @@ const INTERACTIVE_CONTROLS: [i32; 22] = [
     IDC_REGION_ALL_DISPLAYS,
     IDC_LAUNCH_AT_STARTUP,
     IDC_TRAY_LEFT_CLICK,
+    IDC_THEME,
     IDC_RESTORE_DEFAULTS,
     IDOK,
 ];
@@ -287,6 +301,8 @@ pub fn run_settings_dialog(
         window_handle: window_handle.clone(),
         notice: None,
         warning: false,
+        theme_mode: config.theme,
+        theme: DialogTheme::default(),
     };
     // SAFETY: a null module name returns the module containing this executable.
     let module = unsafe { GetModuleHandleW(None) }
@@ -341,6 +357,9 @@ struct DialogState {
     notice: Option<String>,
     /// Whether the text under the shortcut fields is currently a warning.
     warning: bool,
+    /// The theme chosen in the dialog (previewed live, saved with Save).
+    theme_mode: ThemeMode,
+    theme: DialogTheme,
 }
 
 unsafe extern "system" fn settings_dialog_proc(
@@ -385,6 +404,9 @@ unsafe fn settings_dialog_proc_inner(
             .and_then(|()| initialize_controls(hwnd, &initial_config))
             .and_then(|()| initialize_launch_at_startup(hwnd, &mut *state))
             .and_then(|()| {
+                make_keyboard_cues_visible(hwnd);
+                add_tooltips(hwnd);
+                apply_theme(hwnd, state);
                 refresh_shortcut_hint(hwnd, state);
                 read_snapshot(hwnd)
             }) {
@@ -427,7 +449,10 @@ unsafe fn settings_dialog_proc_inner(
                 return 1;
             }
             // Buttons also report focus loss and similar; only clicks act.
-            if notification != BN_CLICKED_CODE && command != IDC_IMAGE_FORMAT {
+            if notification != BN_CLICKED_CODE
+                && command != IDC_IMAGE_FORMAT
+                && command != IDC_THEME
+            {
                 return 1;
             }
             match command {
@@ -463,6 +488,7 @@ unsafe fn settings_dialog_proc_inner(
                     let restored = apply_config_to_controls(hwnd, &Config::default())
                         .and_then(|()| reset_launch_at_startup(hwnd, &*state));
                     refresh_shortcut_hint(hwnd, state);
+                    preview_theme(hwnd, state);
                     if let Err(error) = restored {
                         show_native_error(
                             hwnd,
@@ -470,6 +496,10 @@ unsafe fn settings_dialog_proc_inner(
                             &format!("{error:#}"),
                         );
                     }
+                    1
+                }
+                IDC_THEME if notification == CBN_SELCHANGE => {
+                    preview_theme(hwnd, state);
                     1
                 }
                 IDC_IMAGE_FORMAT if notification == CBN_SELCHANGE => {
@@ -483,14 +513,31 @@ unsafe fn settings_dialog_proc_inner(
                 _ => 0,
             }
         }
-        WM_CTLCOLORSTATIC => {
+        WM_CTLCOLORSTATIC | WM_CTLCOLORDLG | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            let dc = HDC(wparam.0 as *mut core::ffi::c_void);
+            let control = HWND(lparam.0 as *mut core::ffi::c_void);
+            let dark_brush = (*state).theme.control_colors(message, dc, control);
             let hint = GetDlgItem(Some(hwnd), IDC_SHORTCUT_HINT).ok();
-            if (*state).warning && hint.is_some_and(|hint| hint.0 as isize == lparam.0) {
-                let dc = HDC(wparam.0 as *mut core::ffi::c_void);
-                let _ = SetTextColor(dc, WARNING_COLOR);
+            if message == WM_CTLCOLORSTATIC
+                && (*state).warning
+                && hint.is_some_and(|hint| hint.0 as isize == lparam.0)
+            {
+                let _ = SetTextColor(dc, theme::warning_color((*state).theme.appearance()));
                 SetBkMode(dc, TRANSPARENT);
-                return GetSysColorBrush(COLOR_3DFACE).0 as isize;
+                return dark_brush.unwrap_or(GetSysColorBrush(COLOR_3DFACE).0 as isize);
             }
+            dark_brush.unwrap_or(0)
+        }
+        WM_SETTINGCHANGE => {
+            // Windows broadcasts "ImmersiveColorSet" when the app colour mode changes, and
+            // SPI_SETHIGHCONTRAST when a high-contrast theme is switched.
+            if theme::is_immersive_color_change_message(lparam) || wparam.0 == SPI_SETHIGHCONTRAST {
+                apply_theme(hwnd, state);
+            }
+            0
+        }
+        WM_THEMECHANGED | WM_SYSCOLORCHANGE => {
+            apply_theme(hwnd, state);
             0
         }
         WM_VSCROLL => {
@@ -1075,6 +1122,7 @@ fn initialize_controls(hwnd: HWND, config: &Config) -> Result<()> {
             "Show the menu",
         ],
     )?;
+    add_combo_items(hwnd, IDC_THEME, &["Follow Windows", "Light", "Dark"])?;
     install_shortcut_recorder(hwnd, IDC_FULLSCREEN_SHORTCUT)?;
     install_shortcut_recorder(hwnd, IDC_REGION_SHORTCUT)?;
     install_shortcut_recorder(hwnd, IDC_REPEAT_SHORTCUT)?;
@@ -1092,6 +1140,7 @@ fn apply_config_to_controls(hwnd: HWND, config: &Config) -> Result<()> {
     set_combo_selection(hwnd, IDC_PNG_COMPRESSION, values.png_compression_index)?;
     set_combo_selection(hwnd, IDC_MONITOR_SCOPE, values.monitor_scope_index)?;
     set_combo_selection(hwnd, IDC_TRAY_LEFT_CLICK, values.tray_left_click_index)?;
+    set_combo_selection(hwnd, IDC_THEME, values.theme_index)?;
     // SAFETY: the checkbox belongs to this initialized dialog.
     unsafe {
         CheckDlgButton(
@@ -1157,6 +1206,7 @@ fn read_settings_values(hwnd: HWND, current: &Config) -> Result<SettingsValues> 
         png_compression_index: combo_selection(hwnd, IDC_PNG_COMPRESSION)?,
         monitor_scope_index: combo_selection(hwnd, IDC_MONITOR_SCOPE)?,
         tray_left_click_index: combo_selection(hwnd, IDC_TRAY_LEFT_CLICK)?,
+        theme_index: combo_selection(hwnd, IDC_THEME)?,
         include_cursor,
         region_auto_copy,
         region_autosave,
@@ -1182,6 +1232,7 @@ struct SettingsValues {
     png_compression_index: usize,
     monitor_scope_index: usize,
     tray_left_click_index: usize,
+    theme_index: usize,
     include_cursor: bool,
     region_auto_copy: bool,
     region_autosave: bool,
@@ -1213,6 +1264,11 @@ impl SettingsValues {
                 PngCompression::Best => 2,
             },
             monitor_scope_index: usize::from(config.monitor_scope == MonitorScope::VirtualDesktop),
+            theme_index: match config.theme {
+                ThemeMode::System => 0,
+                ThemeMode::Light => 1,
+                ThemeMode::Dark => 2,
+            },
             tray_left_click_index: match config.tray_left_click {
                 TrayLeftClick::Region => 0,
                 TrayLeftClick::FullScreen => 1,
@@ -1306,6 +1362,17 @@ impl SettingsValues {
                 ));
             }
         };
+        let theme = match self.theme_index {
+            0 => ThemeMode::System,
+            1 => ThemeMode::Light,
+            2 => ThemeMode::Dark,
+            _ => {
+                return Err(SettingsInputError::new(
+                    IDC_THEME,
+                    "Theme selection is invalid",
+                ));
+            }
+        };
         let config = Config {
             config_version: CURRENT_CONFIG_VERSION,
             fullscreen_shortcut,
@@ -1326,6 +1393,7 @@ impl SettingsValues {
             editor_color: self.editor_color,
             editor_stroke_width: self.editor_stroke_width,
             tray_left_click,
+            theme,
             first_run_tip_shown: self.first_run_tip_shown,
         };
         config.validate().map_err(|error| {
@@ -1391,6 +1459,7 @@ struct ControlSnapshot {
     png_compression: isize,
     monitor_scope: isize,
     tray_left_click: isize,
+    theme: isize,
     include_cursor: u32,
     region_auto_copy: u32,
     region_autosave: u32,
@@ -1423,6 +1492,9 @@ fn read_snapshot(hwnd: HWND) -> Result<ControlSnapshot> {
         },
         monitor_scope: unsafe {
             SendDlgItemMessageW(hwnd, IDC_MONITOR_SCOPE, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0
+        },
+        theme: unsafe {
+            SendDlgItemMessageW(hwnd, IDC_THEME, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0
         },
         tray_left_click: unsafe {
             SendDlgItemMessageW(
@@ -1677,7 +1749,115 @@ fn set_text_wide(hwnd: HWND, control_id: i32, mut value: Vec<u16>) -> Result<()>
     value.push(0);
     // SAFETY: `value` is terminated and alive for the synchronous copy.
     unsafe { SetDlgItemTextW(hwnd, control_id, PCWSTR(value.as_ptr())) }
-        .with_context(|| format!("could not update settings control {control_id}"))
+        .with_context(|| format!("could not update settings control {control_id}"))?;
+    // Screen readers are told about programmatic changes (a recorded shortcut, a reset, a
+    // new warning); the standard controls do not always raise the event themselves.
+    if let Ok(control) = unsafe { GetDlgItem(Some(hwnd), control_id) } {
+        let event = if control_id == IDC_SHORTCUT_HINT {
+            EVENT_OBJECT_NAMECHANGE
+        } else {
+            EVENT_OBJECT_VALUECHANGE
+        };
+        // SAFETY: plain notification about a live window.
+        unsafe { NotifyWinEvent(event, control, OBJID_CLIENT.0, CHILDID_SELF as i32) };
+    }
+    Ok(())
+}
+
+/// Shows the focus rectangles and the underlined Alt letters from the start, instead of only
+/// after the first Tab or Alt press, so the keyboard position is never invisible.
+unsafe fn make_keyboard_cues_visible(hwnd: HWND) {
+    const UIS_CLEAR: usize = 2;
+    const UISF_HIDEFOCUS: usize = 1;
+    const UISF_HIDEACCEL: usize = 2;
+    let _ = SendMessageW(
+        hwnd,
+        WM_UPDATEUISTATE,
+        Some(WPARAM(
+            UIS_CLEAR | ((UISF_HIDEFOCUS | UISF_HIDEACCEL) << 16),
+        )),
+        Some(LPARAM(0)),
+    );
+}
+
+/// Hover text for the buttons whose label alone ("Reset", "Clear", "Browse...") does not say
+/// what they act on, and a hint for the shortcut fields.
+unsafe fn add_tooltips(hwnd: HWND) {
+    const TIPS: [(i32, PCWSTR); 8] = [
+        (
+            IDC_FULLSCREEN_RESET,
+            w!("Reset the full-screen shortcut to its default"),
+        ),
+        (
+            IDC_REGION_RESET,
+            w!("Reset the region shortcut to its default"),
+        ),
+        (
+            IDC_REPEAT_CLEAR,
+            w!("Turn off the repeat-last-region shortcut"),
+        ),
+        (IDC_BROWSE_DIRECTORY, w!("Choose the autosave folder")),
+        (
+            IDC_RESTORE_DEFAULTS,
+            w!("Restore every setting to its default"),
+        ),
+        (IDC_FULLSCREEN_SHORTCUT, w!("Press the shortcut you want")),
+        (IDC_REGION_SHORTCUT, w!("Press the shortcut you want")),
+        (IDC_REPEAT_SHORTCUT, w!("Press the shortcut you want")),
+    ];
+    let Ok(tooltip) = CreateWindowExW(
+        WS_EX_TOPMOST,
+        TOOLTIPS_CLASSW,
+        PCWSTR::null(),
+        WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP | TTS_NOPREFIX),
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        Some(hwnd),
+        None,
+        None,
+        None,
+    ) else {
+        return;
+    };
+    for (id, text) in TIPS {
+        let Ok(control) = GetDlgItem(Some(hwnd), id) else {
+            continue;
+        };
+        let info = TTTOOLINFOW {
+            cbSize: size_of::<TTTOOLINFOW>() as u32,
+            uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+            hwnd,
+            uId: control.0 as usize,
+            lpszText: PWSTR(text.0.cast_mut()),
+            ..Default::default()
+        };
+        let _ = SendMessageW(
+            tooltip,
+            TTM_ADDTOOLW,
+            Some(WPARAM(0)),
+            Some(LPARAM((&raw const info) as isize)),
+        );
+    }
+}
+
+/// Moves the dialog to the look the chosen theme, the system setting and high contrast give.
+unsafe fn apply_theme(hwnd: HWND, state: *mut DialogState) {
+    let appearance = theme::appearance((*state).theme_mode);
+    (*state).theme.apply(hwnd, appearance);
+}
+
+/// Reads the theme combo box and shows that theme at once, before it is saved.
+unsafe fn preview_theme(hwnd: HWND, state: *mut DialogState) {
+    if let Ok(index) = combo_selection(hwnd, IDC_THEME) {
+        (*state).theme_mode = match index {
+            1 => ThemeMode::Light,
+            2 => ThemeMode::Dark,
+            _ => ThemeMode::System,
+        };
+        apply_theme(hwnd, state);
+    }
 }
 
 unsafe fn confirm_discard(hwnd: HWND) -> bool {
@@ -1752,6 +1932,10 @@ fn settings_spec() -> Spec {
                     Row(vec![
                         label("&Tray icon left-click:"),
                         fixed(IDC_TRAY_LEFT_CLICK, Kind::Combo, "", COMBO_WIDTH),
+                    ]),
+                    Row(vec![
+                        label("Color t&heme:"),
+                        fixed(IDC_THEME, Kind::Combo, "", COMBO_WIDTH),
                     ]),
                 ],
             }),
@@ -1912,6 +2096,69 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn every_field_follows_the_label_that_names_it() {
+        // Screen readers (and Alt+letter) take a field's name from the label directly before
+        // it in tab order, so no edit or combo box may lack one.
+        let cells = spec_cells();
+        for (index, cell) in cells.iter().enumerate() {
+            if !matches!(cell.kind, Kind::Edit(_) | Kind::Combo) {
+                continue;
+            }
+            let label = cells[..index]
+                .iter()
+                .rev()
+                .find(|earlier| earlier.kind != Kind::Spacer)
+                .expect("a field is never the first control");
+            assert!(
+                label.kind == Kind::Label && !label.text.is_empty(),
+                "control {} has no label before it (found {:?})",
+                cell.id,
+                label.text
+            );
+        }
+    }
+
+    #[test]
+    fn tab_order_reads_top_to_bottom_and_left_to_right() {
+        let layout = rustshot::layout::compute(&settings_spec());
+        let stops: Vec<_> = layout
+            .controls()
+            .filter(|placed| placed.cell.kind.is_tab_stop())
+            .collect();
+        for pair in stops.windows(2) {
+            let (a, b) = (pair[0].rect, pair[1].rect);
+            let same_row = a.y < b.bottom() && b.y < a.bottom();
+            assert!(
+                if same_row { b.x > a.x } else { b.y > a.y },
+                "{:?} should come after {:?} in tab order",
+                pair[1].cell.text,
+                pair[0].cell.text
+            );
+        }
+    }
+
+    #[test]
+    fn the_theme_choice_round_trips_and_defaults_to_following_windows() {
+        let values = SettingsValues::from_config(&Config::default());
+        assert_eq!(values.theme_index, 0);
+        for (index, mode) in [
+            (0, ThemeMode::System),
+            (1, ThemeMode::Light),
+            (2, ThemeMode::Dark),
+        ] {
+            let mut values = SettingsValues::from_config(&Config::default());
+            values.theme_index = index;
+            assert_eq!(values.into_config().expect("valid").theme, mode);
+        }
+        let mut values = SettingsValues::from_config(&Config::default());
+        values.theme_index = 9;
+        assert_eq!(
+            values.into_config().expect_err("rejected").control_id,
+            IDC_THEME
+        );
     }
 
     #[test]
@@ -2088,6 +2335,7 @@ mod tests {
             editor_color: rustshot::config::RgbColor::new(12, 34, 56),
             editor_stroke_width: 3,
             tray_left_click: TrayLeftClick::FullScreen,
+            theme: ThemeMode::Dark,
             first_run_tip_shown: true,
         };
 
