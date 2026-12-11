@@ -2843,6 +2843,7 @@ dependencies = [
  "fontdue",
  "global-hotkey",
  "image",
+ "png",
  "rfd",
  "serde",
  "softbuffer",

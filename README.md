@@ -35,7 +35,8 @@ as a portable 64-bit Windows application. No installer is required: extract the 
 - Resizable region selection with move and edge controls.
 - Pen, highlighter, line, arrow, rectangle, ellipse, text, and callout tools.
 - Secure redaction, pixelation, crop, object editing, and undo/redo.
-- Lossless clipboard export, PNG/JPEG saving, and native printing.
+- Lossless clipboard export (PNG plus a classic bitmap, so it pastes into any app), PNG/JPEG saving,
+  and native printing.
 - Optional automatic copy and automatic save after region selection.
 - Configurable global shortcuts and remembered editor preferences.
 - Native Windows interface with no browser or webview runtime.
