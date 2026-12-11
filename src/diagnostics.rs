@@ -148,6 +148,7 @@ fn report_text(config: &Config, log_path: &std::path::Path, recent_log: &str) ->
     let _ = writeln!(report, "Image format: {:?}", config.image_format);
     let _ = writeln!(report, "Monitor scope: {:?}", config.monitor_scope);
     let _ = writeln!(report, "Include cursor: {}", config.include_cursor);
+    let _ = writeln!(report, "Snap to windows: {}", config.snap_to_windows);
     let _ = writeln!(report, "Region auto-copy: {}", config.region_auto_copy);
     let _ = writeln!(
         report,

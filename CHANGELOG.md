@@ -18,6 +18,13 @@ internal Rust library crate.
   legible at 100% scaling, and are skipped on buttons too narrow for them.
 - The hint bar changes with what you are doing: typing text, a popup being open, or an object
   being selected.
+- **Snap to windows** in the region selector. Before you drag, RustShot highlights the visible
+  window under the pointer, using its real frame bounds (without the invisible resize border).
+  Click once to select exactly that window, or drag for a free region as before. Minimized,
+  cloaked (other virtual desktops), click-through and fully transparent windows, the desktop and
+  RustShot's own windows are ignored, and overlapping windows follow their on-screen order. The
+  window list is read once when the overlay opens, so pointer moves stay cheap. Turn it off with
+  **Snap to windows** in Settings (or `snap_to_windows = false` in `config.toml`).
 - Editor keyboard: **Ctrl+C**, **Ctrl+S** and **Ctrl+P** copy, save and print (they did nothing
   before), **Ctrl+Shift+Z** redoes, and the **arrow keys** nudge the selected object by 1 px
   (10 px with Shift) or, with the crop tool, move the captured region.

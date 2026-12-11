@@ -48,7 +48,8 @@ See the [changelog](CHANGELOG.md) for details.
 ## Highlights
 
 - Full-screen capture for the monitor under the pointer or the complete virtual desktop.
-- Resizable region selection with move and edge controls.
+- Resizable region selection with move and edge controls. Hover a window to highlight it and click
+  to capture exactly that window, or drag for a free region.
 - Pen, highlighter, line, arrow, rectangle, ellipse, text, and callout tools.
 - Secure redaction, pixelation, crop, object editing, and undo/redo.
 - Lossless clipboard export (PNG plus a classic bitmap, so it pastes into any app), PNG/JPEG saving,
@@ -118,6 +119,7 @@ Supported settings include:
 - optional cursor inclusion;
 - PNG compression and JPEG quality;
 - automatic region copy and save;
+- window snapping in the region selector (on by default);
 - optionally copying screenshots as a file too (a checkbox in Settings, `clipboard_include_file` in
   `config.toml`, off by default);
 - launch at Windows startup (off by default);
