@@ -16,7 +16,7 @@ use rustshot::{
         config_path, Config, ConfigError, LanguageSetting, MonitorScope, ThemeMode, TrayLeftClick,
     },
     encode::{encode_and_save_atomic, encode_and_save_replace_atomic, EncodeOptions, OutputFormat},
-    frame::{Frame, PhysicalRect},
+    frame::{Frame, PhysicalPoint, PhysicalRect},
     i18n::{self, text as tr, Language, Msg},
     menu_icons::MenuIcon,
     platform::windows::{
@@ -26,9 +26,9 @@ use rustshot::{
             capture_monitor_at_with_cursor, capture_region, capture_virtual_desktop_with_cursor,
             current_cursor_position,
         },
-        clipboard::{copy_to_clipboard, CopyOptions},
+        clipboard::{self, copy_to_clipboard, CopyOptions},
         clock::LocalTime,
-        pin::{pin_frame, PinAction, PinHost},
+        pin::{self, pin_frame, PinAction, PinHost},
         print::{print_frame, PrintOutcome},
         theme,
         windows_list::snap_window_rects,
@@ -59,6 +59,7 @@ const MENU_REPEAT_REGION: &str = "repeat-region";
 const MENU_OPEN_SCREENSHOTS: &str = "open-screenshots";
 const MENU_OPEN_SETTINGS: &str = "open-settings";
 const MENU_DIAGNOSTICS: &str = "diagnostics";
+const MENU_CLOSE_PINS: &str = "close-all-pins";
 const MENU_QUIT: &str = "quit";
 const MENU_LAUNCH_AT_STARTUP: &str = "launch-at-startup";
 const MENU_AUTO_COPY: &str = "auto-copy";
@@ -91,12 +92,17 @@ struct TrayMenuItems {
     startup: CheckMenuItem,
     diagnostics: IconMenuItem,
     quit: IconMenuItem,
+    close_pins: IconMenuItem,
+    /// Whether `close_pins` is currently part of the menu.
+    close_pins_shown: std::cell::Cell<bool>,
 }
 
 thread_local! {
     /// Only the event-loop thread owns the native menu, so only it can update it.
     static TRAY_MENU: std::cell::RefCell<Option<TrayMenuItems>> =
         const { std::cell::RefCell::new(None) };
+    /// The tray menu itself, so items can be added to and removed from it.
+    static TRAY_MENU_HANDLE: std::cell::RefCell<Option<Menu>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Reads the effective startup state, logging and treating errors as off.
@@ -148,6 +154,28 @@ fn refresh_tray_menu() {
             items.auto_copy.set_enabled(!settings_open);
             items.auto_save.set_enabled(!settings_open);
             items.startup.set_enabled(!settings_open);
+            // "Close all pins" is only in the menu while a pin is open.
+            let pins_open = pin::open_count() > 0;
+            if pins_open != items.close_pins_shown.get() {
+                TRAY_MENU_HANDLE.with(|handle| {
+                    if let Some(menu) = handle.borrow().as_ref() {
+                        let changed = if pins_open {
+                            // Right after "Open screenshot folder".
+                            let position = menu
+                                .items()
+                                .iter()
+                                .position(|item| item.id().as_ref() == MENU_OPEN_SCREENSHOTS)
+                                .map_or(3, |index| index + 1);
+                            menu.insert(&items.close_pins, position)
+                        } else {
+                            menu.remove(&items.close_pins)
+                        };
+                        if changed.is_ok() {
+                            items.close_pins_shown.set(pins_open);
+                        }
+                    }
+                });
+            }
         }
     });
 }
@@ -565,6 +593,7 @@ impl RustshotApp {
                 items.startup.set_text(tr(Msg::MenuStartup));
                 items.diagnostics.set_text(tr(Msg::MenuDiagnostics));
                 items.quit.set_text(tr(Msg::MenuQuit));
+                items.close_pins.set_text(tr(Msg::MenuClosePins));
                 items.repeat.set_text(repeat_menu_label(
                     self.config.repeat_region_shortcut.as_ref(),
                 ));
@@ -923,6 +952,33 @@ impl RustshotApp {
         }
     }
 
+    /// Pins the image on the clipboard, placed at the mouse pointer.
+    fn pin_clipboard_image(&mut self) {
+        let frame = match clipboard::read_image_from_clipboard() {
+            Ok(Some(frame)) => frame,
+            Ok(None) => {
+                show_error(Msg::ErrPinClipboard, tr(Msg::ErrPinClipboardEmpty));
+                return;
+            }
+            Err(error) => {
+                show_error(Msg::ErrPinClipboard, &format!("{error:#}"));
+                return;
+            }
+        };
+        let (x, y) = pin::pointer_placement(frame.width(), frame.height());
+        let Ok(frame) = Frame::new(
+            PhysicalPoint::new(x, y),
+            frame.width(),
+            frame.height(),
+            frame.into_rgba(),
+        ) else {
+            return;
+        };
+        if let Err(error) = pin_frame(&frame, self.pin_host()) {
+            show_error(Msg::ErrPinClipboard, &format!("{error:#}"));
+        }
+    }
+
     /// What the pinned screenshots call back into. Pins outlive the editor, so this holds
     /// only a proxy and no app state.
     fn pin_host(&self) -> Rc<PinHost> {
@@ -1030,6 +1086,9 @@ impl RustshotApp {
                 }
                 Err(error) => show_error(Msg::ErrCreateDiagnostics, &error.to_string()),
             },
+            MENU_CLOSE_PINS => {
+                pin::close_all();
+            }
             MENU_QUIT => {
                 if self.busy || self.settings_window.is_some() {
                     show_error(Msg::BusyTitle, tr(Msg::BusyText));
@@ -1235,12 +1294,15 @@ impl ApplicationHandler<AppEvent> for RustshotApp {
                 let fullscreen_id = registered.map(|hotkeys| hotkeys.fullscreen.id());
                 let region_id = registered.map(|hotkeys| hotkeys.region.id());
                 let repeat_id = registered.and_then(|hotkeys| hotkeys.repeat.map(|key| key.id()));
+                let pin_id = registered.and_then(|hotkeys| hotkeys.pin.map(|key| key.id()));
                 if Some(event.id) == fullscreen_id {
                     self.start_capture(CaptureKind::Fullscreen);
                 } else if Some(event.id) == region_id {
                     self.start_capture(CaptureKind::Region);
                 } else if Some(event.id) == repeat_id {
                     self.start_repeat_capture();
+                } else if Some(event.id) == pin_id {
+                    self.pin_clipboard_image();
                 }
             }
             AppEvent::HotKey(_) => {}
@@ -1358,15 +1420,17 @@ struct RegisteredHotkeys {
     region: HotKey,
     /// Optional shortcut that captures the last region again.
     repeat: Option<HotKey>,
+    /// Optional shortcut that pins the clipboard image.
+    pin: Option<HotKey>,
     registered: bool,
 }
 
 impl RegisteredHotkeys {
     fn new(config: &Config) -> Result<Self> {
         let manager = GlobalHotKeyManager::new().context("could not initialize global hotkeys")?;
-        let (fullscreen, region, repeat) = parse_hotkeys(config)?;
+        let (fullscreen, region, repeat, pin) = parse_hotkeys(config)?;
         manager
-            .register_all(&hotkey_list(fullscreen, region, repeat))
+            .register_all(&hotkey_list(fullscreen, region, repeat, pin))
             .with_context(|| {
                 format!(
                     "Windows rejected one of the shortcuts ({}) because another application may already use it",
@@ -1378,22 +1442,24 @@ impl RegisteredHotkeys {
             fullscreen,
             region,
             repeat,
+            pin,
             registered: true,
         })
     }
 
     fn replace(&mut self, config: &Config) -> Result<()> {
-        let (fullscreen, region, repeat) = parse_hotkeys(config)?;
+        let (fullscreen, region, repeat, pin) = parse_hotkeys(config)?;
         if self.registered
             && fullscreen == self.fullscreen
             && region == self.region
             && repeat == self.repeat
+            && pin == self.pin
         {
             return Ok(());
         }
 
-        let previous = hotkey_list(self.fullscreen, self.region, self.repeat);
-        let replacement = hotkey_list(fullscreen, region, repeat);
+        let previous = hotkey_list(self.fullscreen, self.region, self.repeat, self.pin);
+        let replacement = hotkey_list(fullscreen, region, repeat, pin);
         let replacement_manager =
             GlobalHotKeyManager::new().context("could not reinitialize global hotkeys")?;
         let previous_manager = std::mem::replace(&mut self.manager, replacement_manager);
@@ -1423,12 +1489,13 @@ impl RegisteredHotkeys {
         self.fullscreen = fullscreen;
         self.region = region;
         self.repeat = repeat;
+        self.pin = pin;
         self.registered = true;
         Ok(())
     }
 }
 
-type ParsedHotkeys = (HotKey, HotKey, Option<HotKey>);
+type ParsedHotkeys = (HotKey, HotKey, Option<HotKey>, Option<HotKey>);
 
 fn parse_hotkeys(config: &Config) -> Result<ParsedHotkeys> {
     let fullscreen = config
@@ -1445,12 +1512,24 @@ fn parse_hotkeys(config: &Config) -> Result<ParsedHotkeys> {
         .map(|shortcut| shortcut.as_hotkey())
         .transpose()
         .context("invalid repeat-region shortcut")?;
-    Ok((fullscreen, region, repeat))
+    let pin = config
+        .pin_clipboard_shortcut
+        .as_ref()
+        .map(|shortcut| shortcut.as_hotkey())
+        .transpose()
+        .context("invalid pin-clipboard shortcut")?;
+    Ok((fullscreen, region, repeat, pin))
 }
 
-fn hotkey_list(fullscreen: HotKey, region: HotKey, repeat: Option<HotKey>) -> Vec<HotKey> {
+fn hotkey_list(
+    fullscreen: HotKey,
+    region: HotKey,
+    repeat: Option<HotKey>,
+    pin: Option<HotKey>,
+) -> Vec<HotKey> {
     let mut keys = vec![fullscreen, region];
     keys.extend(repeat);
+    keys.extend(pin);
     keys
 }
 
@@ -1458,6 +1537,9 @@ fn shortcut_summary(config: &Config) -> String {
     let mut summary = format!("{}, {}", config.fullscreen_shortcut, config.region_shortcut);
     if let Some(repeat) = &config.repeat_region_shortcut {
         summary.push_str(&format!(", {repeat}"));
+    }
+    if let Some(pin) = &config.pin_clipboard_shortcut {
+        summary.push_str(&format!(", {pin}"));
     }
     summary
 }
@@ -1527,6 +1609,8 @@ fn build_tray_icon(config: &Config) -> Result<TrayIcon> {
         menu_icon(MenuIcon::Report),
         None,
     );
+    let close_pins =
+        IconMenuItem::with_id(MENU_CLOSE_PINS, tr(Msg::MenuClosePins), true, None, None);
     let quit = IconMenuItem::with_id(
         MENU_QUIT,
         tr(Msg::MenuQuit),
@@ -1562,8 +1646,11 @@ fn build_tray_icon(config: &Config) -> Result<TrayIcon> {
             startup,
             diagnostics,
             quit,
+            close_pins,
+            close_pins_shown: std::cell::Cell::new(false),
         });
     });
+    TRAY_MENU_HANDLE.with(|handle| *handle.borrow_mut() = Some(menu.clone()));
 
     TrayIconBuilder::new()
         .with_tooltip(tray_tooltip(config))

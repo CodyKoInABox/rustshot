@@ -71,6 +71,12 @@ use winit::raw_window_handle::{
 
 const IDOK: i32 = 1;
 const IDCANCEL: i32 = 2;
+thread_local! {
+    /// The pin-clipboard shortcut of the config the dialog was opened with.
+    static PIN_CLIPBOARD_SHORTCUT: std::cell::RefCell<Option<Shortcut>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 const IDC_FULLSCREEN_SHORTCUT: i32 = 1001;
 const IDC_REGION_SHORTCUT: i32 = 1002;
 const IDC_AUTOSAVE_DIRECTORY: i32 = 1003;
@@ -1131,6 +1137,9 @@ fn initialize_controls(hwnd: HWND, config: &Config) -> Result<()> {
 
 fn apply_config_to_controls(hwnd: HWND, config: &Config) -> Result<()> {
     let values = SettingsValues::from_config(config);
+    PIN_CLIPBOARD_SHORTCUT.with(|saved| {
+        *saved.borrow_mut() = config.pin_clipboard_shortcut.clone();
+    });
     set_text(hwnd, IDC_FULLSCREEN_SHORTCUT, &values.fullscreen_shortcut)?;
     set_text(hwnd, IDC_REGION_SHORTCUT, &values.region_shortcut)?;
     set_text(hwnd, IDC_REPEAT_SHORTCUT, &values.repeat_shortcut)?;
@@ -1201,6 +1210,7 @@ fn read_settings_values(hwnd: HWND, current: &Config) -> Result<SettingsValues> 
         fullscreen_shortcut,
         region_shortcut,
         repeat_shortcut,
+        base_pin_clipboard_shortcut: PIN_CLIPBOARD_SHORTCUT.with(|saved| saved.borrow().clone()),
         autosave_directory,
         image_format_index: combo_selection(hwnd, IDC_IMAGE_FORMAT)?,
         jpeg_quality,
@@ -1228,6 +1238,8 @@ struct SettingsValues {
     region_shortcut: String,
     /// Empty when the optional shortcut is off.
     repeat_shortcut: String,
+    /// Carried through unchanged: the dialog has no field for it.
+    base_pin_clipboard_shortcut: Option<Shortcut>,
     autosave_directory: PathBuf,
     image_format_index: usize,
     jpeg_quality: String,
@@ -1258,6 +1270,7 @@ impl SettingsValues {
                 .as_ref()
                 .map(Shortcut::display_label)
                 .unwrap_or_default(),
+            base_pin_clipboard_shortcut: config.pin_clipboard_shortcut.clone(),
             autosave_directory: config.autosave_directory.clone(),
             image_format_index: usize::from(config.image_format == ScreenshotFormat::Jpeg),
             jpeg_quality: config.jpeg_quality.to_string(),
@@ -1392,6 +1405,8 @@ impl SettingsValues {
             fullscreen_shortcut,
             region_shortcut,
             repeat_region_shortcut,
+            // Not edited in this dialog; a save must not drop it.
+            pin_clipboard_shortcut: self.base_pin_clipboard_shortcut.clone(),
             autosave_directory: self.autosave_directory,
             image_format,
             jpeg_quality,
@@ -1418,6 +1433,7 @@ impl SettingsValues {
                     ShortcutBinding::Fullscreen => IDC_FULLSCREEN_SHORTCUT,
                     ShortcutBinding::Region => IDC_REGION_SHORTCUT,
                     ShortcutBinding::RepeatRegion => IDC_REPEAT_SHORTCUT,
+                    ShortcutBinding::PinClipboard => IDC_REPEAT_SHORTCUT,
                 },
                 ConfigValidationError::DuplicateShortcuts { .. } => IDC_REGION_SHORTCUT,
                 ConfigValidationError::InvalidJpegQuality(_) => IDC_JPEG_QUALITY,
@@ -2394,6 +2410,7 @@ mod tests {
             fullscreen_shortcut: Shortcut::new("alt+F8").unwrap(),
             region_shortcut: Shortcut::new("control+shift+KeyR").unwrap(),
             repeat_region_shortcut: Some(Shortcut::new("control+alt+shift+F12").unwrap()),
+            pin_clipboard_shortcut: None,
             autosave_directory: PathBuf::from(r"C:\Capturas\área com espaços"),
             image_format: ScreenshotFormat::Jpeg,
             jpeg_quality: 73,

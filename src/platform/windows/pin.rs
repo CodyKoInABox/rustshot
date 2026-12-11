@@ -289,6 +289,9 @@ struct Pin {
 
 thread_local! {
     static PINS: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+    /// Opacity of the last change made to any pin, used for the next new pin. Lives only
+    /// while the app runs and is not written to the configuration.
+    static LAST_OPACITY: Cell<u8> = const { Cell::new(100) };
 }
 
 /// Pins the frame: shows it at its capture position in a new window and
@@ -301,7 +304,7 @@ pub fn pin_frame(frame: &Frame, host: Rc<PinHost>) -> Result<isize> {
         width: frame.width(),
         height: frame.height(),
         zoom: Cell::new(1.0),
-        opacity: Cell::new(100),
+        opacity: Cell::new(LAST_OPACITY.with(Cell::get)),
         smooth: Cell::new(true),
         host,
     });
@@ -345,7 +348,51 @@ pub fn pin_frame(frame: &Frame, host: Rc<PinHost>) -> Result<isize> {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
     PINS.with(|pins| pins.borrow_mut().push(hwnd.0 as isize));
+    let opacity = LAST_OPACITY.with(Cell::get);
+    if opacity != 100 {
+        // SAFETY: the state was attached above and is freed only by WM_NCDESTROY.
+        unsafe { &*state }.set_opacity(hwnd, opacity);
+    }
     Ok(hwnd.0 as isize)
+}
+
+/// Top-left corner for a pin of this size placed at the mouse pointer, kept inside the work
+/// area of the monitor under the pointer when it fits.
+#[must_use]
+pub fn pointer_placement(width: u32, height: u32) -> (i32, i32) {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    let mut cursor = POINT::default();
+    // SAFETY: a writable output.
+    let _ = unsafe { GetCursorPos(&mut cursor) };
+    // SAFETY: MonitorFromPoint always returns a monitor with this flag; the struct carries
+    // its size as the API requires.
+    let work = unsafe {
+        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: u32::try_from(size_of::<MONITORINFO>()).unwrap_or(40),
+            ..Default::default()
+        };
+        GetMonitorInfoW(monitor, &mut info)
+            .as_bool()
+            .then_some(info.rcWork)
+    };
+    let Some(area) = work else {
+        return (cursor.x, cursor.y);
+    };
+    let place = |start: i32, length: u32, low: i32, high: i32| {
+        let length = i32::try_from(length).unwrap_or(i32::MAX);
+        if length >= high - low {
+            low
+        } else {
+            start.clamp(low, high - length)
+        }
+    };
+    (
+        place(cursor.x, width, area.left, area.right),
+        place(cursor.y, height, area.top, area.bottom),
+    )
 }
 
 /// Closes every pin. Returns how many there were.
@@ -426,7 +473,7 @@ impl Pin {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
             let _ = InvalidateRect(Some(hwnd), None, false);
-            if zoom < 1.0 {
+            if (zoom - 1.0).abs() > f64::EPSILON {
                 // One repaint with the smooth filter once the wheel rests.
                 SetTimer(Some(hwnd), QUALITY_TIMER, QUALITY_DELAY_MS, None);
             } else {
@@ -438,6 +485,7 @@ impl Pin {
     fn set_opacity(&self, hwnd: HWND, percent: u8) {
         let percent = percent.clamp(MIN_OPACITY, 100);
         self.opacity.set(percent);
+        LAST_OPACITY.with(|last| last.set(percent));
         // The layered style makes Windows composite the window separately, so it
         // is only on while the pin is see-through.
         // SAFETY: `hwnd` is this pin's live window.
@@ -558,8 +606,10 @@ impl Pin {
                     SRCCOPY,
                 );
             } else {
-                // Enlarging keeps hard pixels; shrinking averages once the wheel rests.
-                let smooth = self.zoom.get() < 1.0 && self.smooth.get();
+                // Any zoom other than 100% is smoothed: enlarging at once, shrinking once the
+                // wheel rests (while it turns, the cheaper nearest-neighbor filter keeps up).
+                let zoom = self.zoom.get();
+                let smooth = (zoom - 1.0).abs() > f64::EPSILON && self.smooth.get();
                 SetStretchBltMode(hdc, if smooth { HALFTONE } else { COLORONCOLOR });
                 if smooth {
                     let _ = SetBrushOrgEx(hdc, 0, 0, None);

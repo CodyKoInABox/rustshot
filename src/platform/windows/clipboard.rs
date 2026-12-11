@@ -511,6 +511,149 @@ fn global_memory_from(
     result.map(|()| memory)
 }
 
+/// Largest image read back from the clipboard, in pixels.
+const MAX_CLIPBOARD_PIXELS: usize = 1 << 28;
+
+/// Reads the image on the clipboard, if there is one, as an opaque frame at the origin.
+///
+/// The bitmap (`CF_DIB`, or `CF_DIBV5` which starts the same way) is used: 24- or 32-bit,
+/// `BI_RGB` or `BI_BITFIELDS`, bottom-up or top-down. Any alpha channel is ignored, as
+/// many programs leave it at zero.
+pub fn read_image_from_clipboard() -> Result<Option<Frame>> {
+    for format in [u32::from(CF_DIB.0), 17 /* CF_DIBV5 */] {
+        if let Some(bytes) = clipboard_bytes(format)? {
+            if let Some(frame) = decode_dib(&bytes) {
+                return Ok(Some(frame));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Copies one clipboard format out, or `None` when the clipboard does not offer it.
+fn clipboard_bytes(format: u32) -> Result<Option<Vec<u8>>> {
+    use windows::Win32::System::{
+        DataExchange::{GetClipboardData, IsClipboardFormatAvailable},
+        Memory::GlobalSize,
+    };
+    // SAFETY: asking whether a format is present does not need the clipboard open.
+    if unsafe { IsClipboardFormatAvailable(format) }.is_err() {
+        return Ok(None);
+    }
+    let _guard = ClipboardGuard::open(owner_window()?)?;
+    // SAFETY: the clipboard is open; the returned handle stays owned by the clipboard and is
+    // only read while it is open.
+    let Ok(handle) = (unsafe { GetClipboardData(format) }) else {
+        return Ok(None);
+    };
+    let memory = HGLOBAL(handle.0);
+    // SAFETY: `memory` is a global memory block owned by the clipboard.
+    let size = unsafe { GlobalSize(memory) };
+    // SAFETY: locks the block; null means it could not be locked.
+    let pointer = unsafe { GlobalLock(memory) }.cast::<u8>();
+    if pointer.is_null() || size == 0 {
+        return Ok(None);
+    }
+    // SAFETY: the block holds at least `size` bytes and stays locked until GlobalUnlock.
+    let bytes = unsafe { std::slice::from_raw_parts(pointer, size) }.to_vec();
+    // SAFETY: pairs with the successful lock above.
+    let _ = unsafe { GlobalUnlock(memory) };
+    Ok(Some(bytes))
+}
+
+fn le_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn le_i32(bytes: &[u8], at: usize) -> Option<i32> {
+    le_u32(bytes, at).map(|v| v as i32)
+}
+
+fn le_u16(bytes: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
+}
+
+/// Decodes a packed DIB (`BITMAPINFOHEADER` or larger, then pixels) into an opaque frame.
+pub fn decode_dib(bytes: &[u8]) -> Option<Frame> {
+    let header = le_u32(bytes, 0)? as usize;
+    if header < 40 || bytes.len() < header {
+        return None;
+    }
+    let width = le_i32(bytes, 4)?;
+    let raw_height = le_i32(bytes, 8)?;
+    let bit_count = le_u16(bytes, 14)?;
+    let compression = le_u32(bytes, 16)?;
+    if width <= 0 || raw_height == 0 || raw_height == i32::MIN {
+        return None;
+    }
+    let (width, height) = (width as usize, raw_height.unsigned_abs() as usize);
+    let top_down = raw_height < 0;
+    if width.checked_mul(height)? > MAX_CLIPBOARD_PIXELS {
+        return None;
+    }
+    let bytes_per_pixel = match bit_count {
+        24 => 3,
+        32 => 4,
+        _ => return None,
+    };
+    // Channel masks: default BGR(A) for BI_RGB, or the three masks that follow the header.
+    let masks = match compression {
+        0 => [0x00ff_0000_u32, 0x0000_ff00, 0x0000_00ff],
+        3 => {
+            let at = if header >= 52 { 40 } else { header };
+            [
+                le_u32(bytes, at)?,
+                le_u32(bytes, at + 4)?,
+                le_u32(bytes, at + 8)?,
+            ]
+        }
+        _ => return None,
+    };
+    let mut offset = header;
+    if compression == 3 && header < 52 {
+        offset += 12;
+    }
+    if header == 40 {
+        offset += (le_u32(bytes, 32)? as usize).saturating_mul(4);
+    }
+    let stride = (width * bytes_per_pixel as usize).div_ceil(4) * 4;
+    let pixels = bytes.get(offset..offset.checked_add(stride.checked_mul(height)?)?)?;
+    let channel = |value: u32, mask: u32| -> u8 {
+        if mask == 0 {
+            return 0;
+        }
+        let shift = mask.trailing_zeros();
+        let bits = mask.count_ones();
+        let raw = (value & mask) >> shift;
+        ((raw * 255 + ((1 << bits) - 1) / 2) / ((1 << bits) - 1)) as u8
+    };
+    let mut rgba = vec![0_u8; width * height * 4];
+    for y in 0..height {
+        let source_row = if top_down { y } else { height - 1 - y };
+        let row = &pixels[source_row * stride..];
+        for x in 0..width {
+            let at = x * bytes_per_pixel as usize;
+            let value = if bytes_per_pixel == 3 {
+                u32::from(row[at]) | (u32::from(row[at + 1]) << 8) | (u32::from(row[at + 2]) << 16)
+            } else {
+                u32::from_le_bytes(row[at..at + 4].try_into().ok()?)
+            };
+            let out = (y * width + x) * 4;
+            rgba[out] = channel(value, masks[0]);
+            rgba[out + 1] = channel(value, masks[1]);
+            rgba[out + 2] = channel(value, masks[2]);
+            rgba[out + 3] = 255;
+        }
+    }
+    Frame::new(
+        crate::frame::PhysicalPoint::new(0, 0),
+        u32::try_from(width).ok()?,
+        u32::try_from(height).ok()?,
+        rgba,
+    )
+    .ok()
+}
+
 struct ClipboardGuard;
 
 impl ClipboardGuard {
@@ -573,6 +716,49 @@ impl Drop for OwnedGlobalMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dib(width: i32, height: i32, bit_count: u16, rows_top_down: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&40_u32.to_le_bytes());
+        out.extend_from_slice(&width.to_le_bytes());
+        out.extend_from_slice(&height.to_le_bytes());
+        out.extend_from_slice(&1_u16.to_le_bytes());
+        out.extend_from_slice(&bit_count.to_le_bytes());
+        out.extend_from_slice(&[0; 24]);
+        for row in rows_top_down {
+            out.extend_from_slice(row);
+        }
+        out
+    }
+
+    #[test]
+    fn decodes_bottom_up_and_top_down_32_bit_dibs_as_opaque_rgba() {
+        // 2x2, rows padded to 4 bytes already. Pixels are BGRX.
+        let top = vec![1, 2, 3, 0, 4, 5, 6, 0];
+        let bottom = vec![7, 8, 9, 0, 10, 11, 12, 0];
+        let bottom_up = super::decode_dib(&dib(2, 2, 32, &[bottom.clone(), top.clone()])).unwrap();
+        assert_eq!((bottom_up.width(), bottom_up.height()), (2, 2));
+        assert_eq!(
+            bottom_up.rgba(),
+            &[3, 2, 1, 255, 6, 5, 4, 255, 9, 8, 7, 255, 12, 11, 10, 255]
+        );
+        let top_down = super::decode_dib(&dib(2, -2, 32, &[top, bottom])).unwrap();
+        assert_eq!(top_down.rgba(), bottom_up.rgba());
+    }
+
+    #[test]
+    fn decodes_24_bit_dibs_with_row_padding_and_rejects_junk() {
+        // 1x2 at 24 bits: each row is 3 bytes padded to 4.
+        let rows = [vec![1, 2, 3, 0], vec![4, 5, 6, 0]];
+        let frame = super::decode_dib(&dib(1, 2, 24, &[rows[1].clone(), rows[0].clone()])).unwrap();
+        assert_eq!(frame.rgba(), &[3, 2, 1, 255, 6, 5, 4, 255]);
+        assert!(super::decode_dib(&[0; 8]).is_none());
+        assert!(super::decode_dib(&dib(1, 2, 8, &[vec![0; 4], vec![0; 4]])).is_none());
+        // Truncated pixels.
+        let mut short = dib(2, 2, 32, &[vec![0; 8], vec![0; 8]]);
+        short.truncate(short.len() - 1);
+        assert!(super::decode_dib(&short).is_none());
+    }
 
     #[test]
     fn registers_the_png_and_drop_effect_formats() {
