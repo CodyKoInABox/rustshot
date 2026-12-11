@@ -613,6 +613,10 @@
               <p>This was a known bug (<a href="https://github.com/CodyKoInABox/rustshot/issues/5">#5</a>). It is fixed on <code>main</code>: Copy now offers a PNG and a classic bitmap, so apps can pick the format they handle best. The fix ships with the next release. If a paste still looks wrong, please <a href="https://github.com/CodyKoInABox/rustshot/issues">report which app you pasted into</a>.</p>
             </details>
             <details>
+              <summary>Why does an HDR screenshot look washed out, or a video window come out black?<span aria-hidden="true"></span></summary>
+              <p>RustShot reads the screen the way Windows draws it for ordinary apps (GDI). On a monitor with HDR turned on, SDR windows capture correctly, but apps that render in HDR can look pale or too bright. Protected video (for example Netflix in Edge) and windows that exclude themselves from capture show up black or missing, and nothing can be captured on the lock screen or a UAC prompt. If you need an exact HDR capture, turn HDR off for the moment of capture.</p>
+            </details>
+            <details>
               <summary>Can I paste a screenshot as a file?<span aria-hidden="true"></span></summary>
               <p>From the next release, yes, as an option. Tick <strong>Also copy as a file</strong> in Settings to also offer a PNG file, which lets you paste into File Explorer or an attachment field. It stays off by default because some apps attach the file instead of inserting the image.</p>
             </details>

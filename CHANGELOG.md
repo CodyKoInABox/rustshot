@@ -77,6 +77,11 @@ internal Rust library crate.
   `BI_BITFIELDS` bitmap could paste flipped, shifted, or transparent in some apps.
 - Saved PNGs now include an sRGB color tag and are stored as plain RGB when the image has no
   transparency, which is smaller and supported by every viewer.
+- Copying no longer fails with "the clipboard is busy" when a clipboard manager or remote-desktop
+  sync holds the clipboard for a moment. RustShot now retries for about a second instead of a
+  tenth of a second, which costs nothing when the clipboard is free.
+- The app manifest now also declares per-monitor DPI awareness the way Windows 10 version 1607
+  expects, so captures are in real pixels there too (newer builds already used the newer setting).
 
 ## [1.0.1] - 2026-11-06
 

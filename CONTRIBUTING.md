@@ -51,3 +51,19 @@ Then:
    above, and note any app that now shows a file or attachment instead of the image.
 3. Save once as PNG and once as JPEG into a folder with non-ASCII characters (for example
    `C:\Capturas ação`). Both files open in Photos and in a browser.
+
+## Manual capture smoke test (Windows, about 5 minutes)
+
+Run this on a real desktop before a release that touches capture or DPI code. Capture a
+region with **Ctrl+Shift+F10** and a full screen with **Ctrl+Shift+F11** in each case. The saved
+or pasted image must match what was on screen: same size in pixels, nothing shifted or cropped.
+
+| Setup | Expected result |
+| --- | --- |
+| One monitor at 100% and one at 150% or 200% scaling (**Settings > System > Display**) | Each monitor captures at its native pixel size and the region lines up with the selection on both. |
+| A secondary monitor to the left of or above the primary (negative coordinates) | The overlay opens on that monitor and the saved region is the part you selected. |
+| Monitor scope set to **Virtual desktop** with monitors of different sizes | One image of the whole desktop; unused gaps are black, not transparent. |
+| A semi-transparent window, a tooltip and an open context menu on screen | They appear in the capture. If any is missing, note which app and Windows build. |
+| **HDR** turned on for the monitor (**Settings > System > Display > HDR**) | Ordinary windows look correct. HDR video or HDR-rendering apps can look washed out or too bright, which is a known GDI limit (see the website FAQ). |
+| A protected video (Netflix or Prime Video in Edge) or a window excluded from capture | The area is black or missing, and RustShot does not crash or hang. |
+| Capture while a UAC prompt is open or the PC is locked | Nothing is captured, or an error dialog appears. RustShot stays running and works again afterwards. |
