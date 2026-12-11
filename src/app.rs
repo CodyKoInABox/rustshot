@@ -529,7 +529,9 @@ impl RustshotApp {
                     }
                 },
             }
-            .map_err(|error| error.to_string());
+            // "{:#}" keeps the Windows cause (for example "Access is denied" on the lock screen
+            // or a secure desktop) instead of only the outermost context message.
+            .map_err(|error| format!("{error:#}"));
             let _ = proxy.send_event(AppEvent::CaptureFinished { kind, result });
         });
     }

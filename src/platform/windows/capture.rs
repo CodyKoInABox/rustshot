@@ -79,17 +79,23 @@ pub fn capture_virtual_desktop() -> Result<Frame> {
 /// Captures the virtual desktop and optionally composites the native pointer.
 pub fn capture_virtual_desktop_with_cursor(include_cursor: bool) -> Result<Frame> {
     let monitors = monitor_rects()?;
-    let Some(first) = monitors.first().copied() else {
+    let Some(bounds) = union_bounds(&monitors) else {
         bail!("Windows reported no capturable monitors");
     };
-    let bounds = monitors.iter().fold(first, |union, rect| RECT {
+    let frame = capture_desktop_rects(bounds, &monitors)?;
+    include_cursor_if_requested(frame, include_cursor)
+}
+
+/// The smallest rectangle containing every monitor. Monitors left of or above the primary one
+/// have negative coordinates, so the result can start at a negative origin.
+fn union_bounds(monitors: &[RECT]) -> Option<RECT> {
+    let (first, rest) = monitors.split_first()?;
+    Some(rest.iter().fold(*first, |union, rect| RECT {
         left: union.left.min(rect.left),
         top: union.top.min(rect.top),
         right: union.right.max(rect.right),
         bottom: union.bottom.max(rect.bottom),
-    });
-    let frame = capture_desktop_rects(bounds, &monitors)?;
-    include_cursor_if_requested(frame, include_cursor)
+    }))
 }
 
 /// Copies each monitor rectangle of the desktop into one frame covering
@@ -648,9 +654,11 @@ impl Drop for DibSurface {
 #[cfg(test)]
 mod tests {
     use super::{
-        bgra_to_opaque_rgba_in_place, composite_cursor_patch, rgba_len, OwnedIconInfo, PatchRect,
+        bgra_to_opaque_rgba_in_place, composite_cursor_patch, rgba_len, union_bounds,
+        OwnedIconInfo, PatchRect,
     };
     use crate::frame::{Frame, PhysicalPoint};
+    use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetIconInfo, LoadCursorW, HICON, ICONINFO, IDC_ARROW, IDC_IBEAM,
     };
@@ -716,6 +724,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn union_bounds_spans_monitors_with_negative_origins_and_mixed_sizes() {
+        let rect = |left, top, right, bottom| RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        assert!(union_bounds(&[]).is_none());
+
+        // A 4K monitor left of a 1080p primary, plus a portrait monitor above and to the right.
+        let monitors = [
+            rect(0, 0, 1920, 1080),
+            rect(-3840, -540, 0, 1620),
+            rect(1920, -1200, 2760, 720),
+        ];
+        let bounds = union_bounds(&monitors).unwrap();
+        assert_eq!(
+            (bounds.left, bounds.top, bounds.right, bounds.bottom),
+            (-3840, -1200, 2760, 1620)
+        );
+        // Every monitor lands inside the frame at a non-negative offset.
+        for monitor in &monitors {
+            assert!(monitor.left - bounds.left >= 0 && monitor.top - bounds.top >= 0);
+            assert!(monitor.right - bounds.left <= bounds.right - bounds.left);
+            assert!(monitor.bottom - bounds.top <= bounds.bottom - bounds.top);
+        }
+
+        let single = union_bounds(&monitors[1..2]).unwrap();
+        assert_eq!((single.left, single.top), (-3840, -540));
     }
 
     #[test]

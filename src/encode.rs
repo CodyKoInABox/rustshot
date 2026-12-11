@@ -572,6 +572,15 @@ mod tests {
             assert!(chunks
                 .iter()
                 .any(|(kind, data)| kind == b"sRGB" && data == &[0]));
+            // No pHYs (viewers assume 96 DPI instead of a guessed monitor DPI) and no gAMA,
+            // cHRM or iCCP that could disagree with the sRGB chunk.
+            for kind in [b"pHYs", b"gAMA", b"cHRM", b"iCCP"] {
+                assert!(
+                    chunks.iter().all(|(chunk, _)| chunk != kind),
+                    "unexpected {:?} chunk",
+                    String::from_utf8_lossy(kind)
+                );
+            }
             assert_eq!(chunks.last().unwrap().0, *b"IEND");
 
             let decoded = image::load_from_memory(&encoded).unwrap().to_rgba8();
