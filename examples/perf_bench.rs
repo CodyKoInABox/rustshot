@@ -8,12 +8,36 @@ use std::{hint::black_box, time::Instant};
 
 use rustshot::{
     annotation::{flatten, Annotation, Color, Point, StrokeStyle},
-    encode::{encode, EncodeOptions, OutputFormat, PngCompression},
+    dib,
+    encode::{
+        encode, encode_clipboard_png, png_threads, EncodeOptions, OutputFormat, PngCompression,
+    },
     frame::{Frame, PhysicalPoint, PhysicalRect},
     raster::{self, Rect},
 };
 
 const BRIGHTNESS: u8 = 42;
+
+/// The clipboard PNG before it was banded: png crate, fdeflate, Sub filter, RGBA.
+fn legacy_clipboard_png(frame: &Frame) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, frame.width(), frame.height());
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    encoder.set_filter(png::Filter::Sub);
+    encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(frame.rgba()).unwrap();
+    writer.finish().unwrap();
+    out
+}
+
+fn build_dib(frame: &Frame, threads: usize) -> Vec<u8> {
+    let mut output = vec![0_u8; dib::packed_len(frame).unwrap()];
+    dib::write_packed_with_threads(frame, &mut output, threads).unwrap();
+    output
+}
 
 /// Pre-optimization overlay dimming, kept for before/after comparisons.
 fn legacy_dim(buffer: &mut [u32], rgba: &[u8], brightness: u8) {
@@ -291,6 +315,59 @@ fn main() {
             bench.run(label, name, 6, || {
                 black_box(encode(&source, options).unwrap());
             });
+        }
+
+        bench.run(
+            label,
+            "copy: editor export (copy of the pixels)",
+            20,
+            || {
+                black_box(source.rgba().to_vec());
+            },
+        );
+        bench.run(label, "copy: editor export (Frame::clone)", 20, || {
+            black_box(source.clone());
+        });
+        bench.run(label, "copy: DIB, 1 thread (before)", 20, || {
+            black_box(build_dib(&source, 1));
+        });
+        bench.run(label, "copy: DIB, 4 threads", 20, || {
+            black_box(build_dib(&source, 4));
+        });
+        bench.run(label, "copy: PNG (before: png crate fdeflate)", 10, || {
+            black_box(legacy_clipboard_png(&source));
+        });
+        bench.run(label, "copy: PNG (banded, all cores)", 10, || {
+            black_box(encode_clipboard_png(&source, png_threads()));
+        });
+        bench.run(label, "copy: DIB + PNG at once (before)", 10, || {
+            std::thread::scope(|scope| {
+                let png = scope.spawn(|| legacy_clipboard_png(&source));
+                black_box(build_dib(&source, 1));
+                black_box(png.join().unwrap());
+            });
+        });
+        bench.run(label, "copy: DIB + PNG at once (after)", 10, || {
+            std::thread::scope(|scope| {
+                let png = scope.spawn(|| encode_clipboard_png(&source, png_threads()));
+                black_box(build_dib(&source, 4));
+                black_box(png.join().unwrap());
+            });
+        });
+        #[cfg(windows)]
+        {
+            use rustshot::platform::windows::clipboard::{copy_to_clipboard, CopyOptions};
+            let options = CopyOptions {
+                include_file: false,
+            };
+            // The clipboard may be unavailable (no interactive desktop), so probe first.
+            if copy_to_clipboard(&source, options).is_ok() {
+                bench.run(label, "copy: copy_to_clipboard (real, Windows)", 6, || {
+                    copy_to_clipboard(&source, options).unwrap();
+                });
+            } else {
+                eprintln!("clipboard unavailable: skipping the real copy benchmark");
+            }
         }
     }
 

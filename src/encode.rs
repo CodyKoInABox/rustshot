@@ -14,7 +14,7 @@ use thiserror::Error;
 use crate::{
     config::{Config, PngCompression as ConfigPngCompression, ScreenshotFormat},
     frame::Frame,
-    png_parallel::{encode_png, Channels},
+    png_parallel::{encode_png, Filtering, Pixels, Settings},
 };
 
 const TEMP_FILE_ATTEMPTS: usize = 32;
@@ -129,43 +129,49 @@ pub fn encode(frame: &Frame, options: EncodeOptions) -> Result<Vec<u8>, EncodeEr
     let mut encoded = Vec::new();
     match options.format {
         OutputFormat::Png => {
-            let opaque = is_opaque(frame.rgba());
-            let rgb;
-            let (pixels, channels) = if opaque {
-                rgb = rgba_to_rgb(frame.rgba());
-                (&rgb[..], Channels::Rgb)
+            let pixels = if is_opaque(frame.rgba()) {
+                Pixels::OpaqueRgba(frame.rgba())
             } else {
-                (frame.rgba(), Channels::Rgba)
+                Pixels::Rgba(frame.rgba())
             };
             encoded = match options.png_compression {
-                PngCompression::Fast => write_png(
-                    frame,
-                    pixels,
-                    if opaque {
-                        png::ColorType::Rgb
-                    } else {
-                        png::ColorType::Rgba
-                    },
-                    png::Compression::Fast,
-                    png::Filter::Adaptive,
-                )?,
+                PngCompression::Fast => match pixels {
+                    Pixels::Rgba(rgba) => write_png(
+                        frame,
+                        rgba,
+                        png::ColorType::Rgba,
+                        png::Compression::Fast,
+                        png::Filter::Adaptive,
+                    )?,
+                    _ => write_png(
+                        frame,
+                        &rgba_to_rgb(frame.rgba()),
+                        png::ColorType::Rgb,
+                        png::Compression::Fast,
+                        png::Filter::Adaptive,
+                    )?,
+                },
                 // zlib levels 6 and 9 are what the png crate used for these modes
                 // (same sizes), now split across threads.
                 PngCompression::Default => encode_png(
                     frame.width(),
                     frame.height(),
-                    channels,
                     pixels,
-                    6,
-                    png_threads(),
+                    Settings {
+                        level: 6,
+                        threads: png_threads(),
+                        filtering: Filtering::Adaptive,
+                    },
                 ),
                 PngCompression::Best => encode_png(
                     frame.width(),
                     frame.height(),
-                    channels,
                     pixels,
-                    9,
-                    png_threads(),
+                    Settings {
+                        level: 9,
+                        threads: png_threads(),
+                        filtering: Filtering::Adaptive,
+                    },
                 ),
             };
         }
@@ -184,32 +190,28 @@ pub fn encode(frame: &Frame, options: EncodeOptions) -> Result<Vec<u8>, EncodeEr
 
 /// Encodes an opaque PNG for the clipboard's registered "PNG" format.
 ///
-/// Copy latency matters more than size here, so this uses the fastest
-/// compression mode (fdeflate) with the Sub filter and skips the RGB repack:
-/// on a 3840x2160 UI screenshot that is roughly 10x faster than the default
-/// file settings. Alpha is forced to 255 to match the DIB published alongside.
-pub fn encode_clipboard_png(frame: &Frame) -> Result<Vec<u8>, EncodeError> {
-    let compression = png::Compression::Fast;
-    let filter = png::Filter::Sub;
-    if is_opaque(frame.rgba()) {
-        return write_png(
-            frame,
-            frame.rgba(),
-            png::ColorType::Rgba,
-            compression,
-            filter,
-        );
-    }
-    let mut opaque = frame.rgba().to_vec();
-    for pixel in opaque.as_chunks_mut::<4>().0 {
-        pixel[3] = u8::MAX;
-    }
-    write_png(frame, &opaque, png::ColorType::Rgba, compression, filter)
+/// Copy latency matters more than size here. Bands are filtered with Sub only and deflated
+/// at zlib level 1 across `threads` threads, which on a 3840x2160 screenshot is faster than
+/// the png crate's single-threaded fdeflate mode (in this build, 2-3x with 4 threads) and
+/// also writes smaller files on UI content. Alpha is dropped inside the workers: the PNG is
+/// plain 8-bit RGB, matching the opaque DIB published alongside.
+#[must_use]
+pub fn encode_clipboard_png(frame: &Frame, threads: usize) -> Vec<u8> {
+    encode_png(
+        frame.width(),
+        frame.height(),
+        Pixels::OpaqueRgba(frame.rgba()),
+        Settings {
+            level: 1,
+            threads,
+            filtering: Filtering::Sub,
+        },
+    )
 }
 
-/// Worker threads for the banded PNG writer: every core up to 8, since more
+/// Worker threads for the banded PNG writers: every core up to 8, since more
 /// bands than that only add scheduling overhead on a screenshot-sized image.
-fn png_threads() -> usize {
+pub fn png_threads() -> usize {
     std::thread::available_parallelism()
         .map_or(1, usize::from)
         .min(8)
@@ -624,13 +626,13 @@ mod tests {
 
     #[test]
     fn clipboard_png_round_trips_and_is_opaque() {
-        let encoded = encode_clipboard_png(&opaque_frame()).unwrap();
+        let encoded = encode_clipboard_png(&opaque_frame(), 2);
         assert!(png_chunks(&encoded).iter().any(|(kind, _)| kind == b"sRGB"));
         let decoded = image::load_from_memory(&encoded).unwrap().to_rgba8();
         assert_eq!(decoded.dimensions(), (3, 2));
         assert_eq!(decoded.as_raw(), opaque_frame().rgba());
 
-        let encoded = encode_clipboard_png(&frame()).unwrap();
+        let encoded = encode_clipboard_png(&frame(), 2);
         let decoded = image::load_from_memory(&encoded).unwrap().to_rgba8();
         assert_eq!(decoded.as_raw(), &[255, 0, 0, 255, 0, 0, 255, 255]);
     }

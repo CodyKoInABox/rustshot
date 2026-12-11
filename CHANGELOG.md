@@ -71,6 +71,11 @@ internal Rust library crate.
 
 ### Changed
 
+- Copying a screenshot is faster. The clipboard PNG is now compressed in parallel bands (zlib level 1,
+  Sub filter, plain RGB instead of RGBA), the bitmap is converted on several threads, and the editor
+  no longer copies the whole image when you press copy, save or print. On a 3840x2160 screenshot under
+  Wine on an 8-thread box that is about 3x less encode work on the critical path (about 53 ms down to
+  16 ms for the editor export, bitmap and PNG together). The clipboard PNG is also smaller on UI content.
 - **Esc steps back one level at a time**: it closes an open popup or discards the text or
   callout being typed, then cancels a drag, then deselects the selected object, and only then
   cancels the capture. Esc never deletes annotations.

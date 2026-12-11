@@ -59,7 +59,7 @@ use windows::{
 
 use crate::{
     dib,
-    encode::{encode_clipboard_png, save_atomic},
+    encode::{encode_clipboard_png, png_threads, save_atomic},
     frame::Frame,
     platform::windows::clock::LocalTime,
 };
@@ -299,8 +299,12 @@ unsafe extern "system" fn owner_window_proc(
 fn publish(owner: HWND, frame: &Frame, options: CopyOptions) -> Result<()> {
     let png_format = png_clipboard_format();
     thread::scope(|scope| {
-        let png_worker =
-            png_format.map(|format| (format, scope.spawn(|| encode_clipboard_png(frame))));
+        let png_worker = png_format.map(|format| {
+            (
+                format,
+                scope.spawn(|| encode_clipboard_png(frame, png_threads())),
+            )
+        });
         let mut dib = create_dib(frame)?;
         let drop_effect = if options.include_file {
             drop_effect_clipboard_format().zip(
@@ -329,7 +333,7 @@ fn publish(owner: HWND, frame: &Frame, options: CopyOptions) -> Result<()> {
         // The PNG finishes encoding while Windows copies the DIB. It is an
         // extra: if it cannot be produced, the DIB alone still pastes.
         let png = png_worker.and_then(|(format, worker)| {
-            let bytes = worker.join().ok()?.ok()?;
+            let bytes = worker.join().ok()?;
             Some((format, bytes))
         });
         let Some((format, png)) = png else {
@@ -468,9 +472,14 @@ fn prune_temp_files(directory: &Path, keep: usize, max_age: Duration, now: Syste
     }
 }
 
+/// Threads for the DIB conversion. The PNG workers run at the same time, so this stays modest.
+const DIB_THREADS: usize = 4;
+
 fn create_dib(frame: &Frame) -> Result<OwnedGlobalMemory> {
     let length = dib::packed_len(frame)?;
-    global_memory_from(length, |output| Ok(dib::write_packed(frame, output)?))
+    global_memory_from(length, |output| {
+        Ok(dib::write_packed_with_threads(frame, output, DIB_THREADS)?)
+    })
 }
 
 /// Allocates movable global memory of `length` bytes and lets `fill` write it.
