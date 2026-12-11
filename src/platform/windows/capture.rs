@@ -27,7 +27,7 @@ use windows::{
     },
 };
 
-use crate::frame::{Frame, PhysicalPoint};
+use crate::frame::{Frame, PhysicalPoint, PhysicalRect};
 
 const RGBA_CHANNELS: usize = 4;
 
@@ -68,6 +68,35 @@ pub fn capture_monitor_at_with_cursor(x: i32, y: i32, include_cursor: bool) -> R
     let bounds = monitor_rect(monitor)?;
     let frame = capture_desktop_rects(bounds, &[bounds])?;
     include_cursor_if_requested(frame, include_cursor)
+}
+
+/// Captures one rectangle of the desktop, in physical desktop pixels, without any overlay.
+///
+/// Fails when the rectangle is no longer inside the virtual desktop, for example after a monitor
+/// was unplugged or the layout changed since the region was selected.
+pub fn capture_region(region: PhysicalRect, include_cursor: bool) -> Result<Frame> {
+    let desktop =
+        union_bounds(&monitor_rects()?).context("Windows reported no capturable monitors")?;
+    if !region_within(desktop, region) {
+        bail!("the region is no longer on screen; capture a new one");
+    }
+    let bounds = RECT {
+        left: region.x(),
+        top: region.y(),
+        right: i32::try_from(region.right()).context("region right edge is not representable")?,
+        bottom: i32::try_from(region.bottom())
+            .context("region bottom edge is not representable")?,
+    };
+    let frame = capture_desktop_rects(bounds, &[bounds])?;
+    include_cursor_if_requested(frame, include_cursor)
+}
+
+/// Whether the whole of region lies inside the desktop bounding box.
+fn region_within(desktop: RECT, region: PhysicalRect) -> bool {
+    i64::from(region.x()) >= i64::from(desktop.left)
+        && i64::from(region.y()) >= i64::from(desktop.top)
+        && region.right() <= i64::from(desktop.right)
+        && region.bottom() <= i64::from(desktop.bottom)
 }
 
 /// Captures every attached monitor and composites them into one virtual-desktop
@@ -654,10 +683,10 @@ impl Drop for DibSurface {
 #[cfg(test)]
 mod tests {
     use super::{
-        bgra_to_opaque_rgba_in_place, composite_cursor_patch, rgba_len, union_bounds,
-        OwnedIconInfo, PatchRect,
+        bgra_to_opaque_rgba_in_place, composite_cursor_patch, region_within, rgba_len,
+        union_bounds, OwnedIconInfo, PatchRect,
     };
-    use crate::frame::{Frame, PhysicalPoint};
+    use crate::frame::{Frame, PhysicalPoint, PhysicalRect};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetIconInfo, LoadCursorW, HICON, ICONINFO, IDC_ARROW, IDC_IBEAM,
@@ -724,6 +753,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn region_must_lie_fully_inside_the_desktop_bounds() {
+        let desktop = RECT {
+            left: -1920,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let region = |x, y, width, height| {
+            PhysicalRect::new(PhysicalPoint::new(x, y), width, height).unwrap()
+        };
+        assert!(region_within(desktop, region(-1920, 0, 3840, 1080)));
+        assert!(region_within(desktop, region(-100, 10, 200, 20)));
+        assert!(
+            !region_within(desktop, region(-1921, 0, 10, 10)),
+            "left of the desktop"
+        );
+        assert!(
+            !region_within(desktop, region(1900, 0, 30, 10)),
+            "past the right edge"
+        );
+        assert!(
+            !region_within(desktop, region(0, 1075, 10, 10)),
+            "below the bottom"
+        );
     }
 
     #[test]

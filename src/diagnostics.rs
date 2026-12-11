@@ -149,6 +149,14 @@ fn report_text(config: &Config, log_path: &std::path::Path, recent_log: &str) ->
     let _ = writeln!(report, "Monitor scope: {:?}", config.monitor_scope);
     let _ = writeln!(report, "Include cursor: {}", config.include_cursor);
     let _ = writeln!(report, "Snap to windows: {}", config.snap_to_windows);
+    let _ = writeln!(
+        report,
+        "Repeat-region shortcut: {}",
+        config
+            .repeat_region_shortcut
+            .as_ref()
+            .map_or_else(|| "off".to_owned(), |shortcut| shortcut.display_label())
+    );
     let _ = writeln!(report, "Region auto-copy: {}", config.region_auto_copy);
     let _ = writeln!(
         report,

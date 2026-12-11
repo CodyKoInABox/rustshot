@@ -104,6 +104,11 @@ Window snapping adds no per-move work beyond a linear scan of at most a few doze
 window list is built once on the capture worker, so pointer moves never call into Windows. Only
 the previous and the new highlight area are repainted, through the same incremental path as a drag.
 
+Repeat last region keeps one `PhysicalRect` in memory (not in `config.toml`, so it can never point at monitors
+from an earlier session). The shortcut or tray item captures just that rectangle on the worker
+thread, checks it still lies inside the virtual desktop, and sends the frame through the same
+copy/autosave path as a region selection. No overlay or screen-sized buffer is involved.
+
 Object dragging temporarily replaces that cache with one base frame that excludes the manipulated
 object plus one small vector preview. It does not retain a third region-sized frame. Pointer moves
 mutate the preview object in place, so idle movement and dragging do not clone the document.

@@ -16,6 +16,7 @@ pub enum MenuIcon {
     Settings,
     Report,
     Quit,
+    Repeat,
 }
 
 struct Canvas([bool; SIZE * SIZE]);
@@ -110,6 +111,24 @@ impl MenuIcon {
                     canvas.fill(5, y, 10, y);
                 }
             }
+            Self::Repeat => {
+                // A circular arrow: a ring open at the top right, with an arrow head there.
+                for y in 0..SIZE {
+                    for x in 0..SIZE {
+                        let dx = x as f32 - 7.5;
+                        let dy = y as f32 - 8.5;
+                        let distance = (dx * dx + dy * dy).sqrt();
+                        let in_gap = dx > 0.5 && dy < -1.0;
+                        if (4.2..=5.9).contains(&distance) && !in_gap {
+                            canvas.set(x, y);
+                        }
+                    }
+                }
+                // Right-pointing head at the top, where the ring is open.
+                for (x, top, bottom) in [(6, 1, 6), (7, 1, 6), (8, 2, 5), (9, 3, 4)] {
+                    canvas.fill(x, top, x, bottom);
+                }
+            }
             Self::Quit => {
                 for offset in 0..10 {
                     canvas.fill(3 + offset, 3 + offset, 4 + offset, 3 + offset);
@@ -125,13 +144,14 @@ impl MenuIcon {
 mod tests {
     use super::{MenuIcon, SIZE};
 
-    const ALL: [MenuIcon; 6] = [
+    const ALL: [MenuIcon; 7] = [
         MenuIcon::Region,
         MenuIcon::FullScreen,
         MenuIcon::Folder,
         MenuIcon::Settings,
         MenuIcon::Report,
         MenuIcon::Quit,
+        MenuIcon::Repeat,
     ];
 
     #[test]
