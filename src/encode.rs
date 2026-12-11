@@ -609,6 +609,66 @@ mod tests {
         assert_eq!(decoded.dimensions(), (2, 1));
     }
 
+    /// Returns (marker, segment payload) pairs up to the start of scan.
+    fn jpeg_segments(encoded: &[u8]) -> Vec<(u8, Vec<u8>)> {
+        assert_eq!(&encoded[..2], b"\xff\xd8", "SOI");
+        let mut segments = Vec::new();
+        let mut rest = &encoded[2..];
+        loop {
+            assert_eq!(rest[0], 0xff);
+            let marker = rest[1];
+            let length = usize::from(u16::from_be_bytes([rest[2], rest[3]]));
+            segments.push((marker, rest[4..2 + length].to_vec()));
+            if marker == 0xda {
+                return segments;
+            }
+            rest = &rest[2 + length..];
+        }
+    }
+
+    #[test]
+    fn jpeg_is_baseline_jfif_without_chroma_subsampling() {
+        let options = EncodeOptions::new(OutputFormat::Jpeg, 90, PngCompression::Default).unwrap();
+        let encoded = encode(&opaque_frame(), options).unwrap();
+        assert_eq!(&encoded[encoded.len() - 2..], b"\xff\xd9", "EOI");
+        let segments = jpeg_segments(&encoded);
+
+        assert_eq!(segments[0].0, 0xe0, "APP0 comes first");
+        assert_eq!(&segments[0].1[..5], b"JFIF\0");
+        assert!(
+            segments.iter().all(|(marker, _)| *marker != 0xc2),
+            "not progressive"
+        );
+        let (_, frame) = segments
+            .iter()
+            .find(|(marker, _)| *marker == 0xc0)
+            .expect("baseline SOF0");
+        assert_eq!(frame[0], 8, "8-bit samples");
+        assert_eq!(&frame[1..5], &[0, 2, 0, 3], "height, width");
+        assert_eq!(frame[5], 3, "YCbCr");
+        for component in frame[6..].as_chunks::<3>().0 {
+            assert_eq!(component[1], 0x11, "4:4:4 keeps screenshot text sharp");
+        }
+    }
+
+    #[test]
+    fn saves_to_unicode_directories_and_file_names() {
+        let directory = TestDirectory::new();
+        for name in ["Captura ação 日本語 😀.png", "Снимок экрана.jpg"] {
+            let destination = directory.path().join("Pasta não-ASCII ✓").join(name);
+            let format = if name.ends_with(".png") {
+                OutputFormat::Png
+            } else {
+                OutputFormat::Jpeg
+            };
+            let options = EncodeOptions::new(format, 90, PngCompression::Fast).unwrap();
+            encode_and_save_atomic(&opaque_frame(), options, &destination).unwrap();
+            encode_and_save_replace_atomic(&opaque_frame(), options, &destination).unwrap();
+            let decoded = image::open(&destination).unwrap();
+            assert_eq!(decoded.dimensions(), (3, 2));
+        }
+    }
+
     #[test]
     fn invalid_jpeg_quality_is_rejected() {
         assert!(matches!(

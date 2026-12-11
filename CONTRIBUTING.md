@@ -23,3 +23,31 @@ any Windows configurations exercised manually. Commits and issue attachments mus
 private screenshots, unreviewed diagnostic data, signing credentials, or private keys.
 
 Security vulnerabilities follow the private reporting process in [SECURITY.md](SECURITY.md).
+
+## Manual paste smoke test (Windows, about 5 minutes)
+
+CI cannot paste into real apps, so check this on a real Windows desktop before a release that
+touches clipboard or encoding code. Capture a region containing text and a strong color (for example
+a red button), press **Ctrl+C** or **Enter** in the editor, then paste with **Ctrl+V** into each
+target. Each one should show the exact image: the right way up, not shifted, not transparent or
+black, with no color swap (red stays red).
+
+| Target | Expected result |
+| --- | --- |
+| Paint | Image pastes at full size. |
+| Word or PowerPoint | Image is inserted inline as a picture, not as an icon. |
+| Outlook new mail body | Image is inserted inline. |
+| Chrome or Edge: a Gmail draft, or any page with a paste box | Image is inserted inline. |
+| Discord, Slack, Teams | Image upload preview appears. |
+| Telegram and WhatsApp desktop | Image preview appears, offered as a photo. |
+| GIMP (**Edit > Paste as > New Image**), Photoshop, or Paint.NET | Image opens with no transparency. |
+| **Win+V** clipboard history | Shows a thumbnail; pasting from it works. |
+
+Then:
+
+1. Quit RustShot from the tray and paste into Paint again. The image must still paste.
+2. Set `clipboard_include_file = true` in `config.toml`, restart, and copy again. Pasting into a
+   File Explorer folder creates `Rustshot_<time>.png`. Recheck Word, Outlook, Discord, and Chrome
+   above, and note any app that now shows a file or attachment instead of the image.
+3. Save once as PNG and once as JPEG into a folder with non-ASCII characters (for example
+   `C:\Capturas ação`). Both files open in Photos and in a browser.
