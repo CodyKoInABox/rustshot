@@ -57,6 +57,7 @@ See the [changelog](CHANGELOG.md) for details.
 - Optional automatic copy and automatic save after region selection.
 - Configurable global shortcuts and remembered editor preferences.
 - Native Windows interface with no browser or webview runtime.
+- English and Português (Brasil), chosen from the Windows language or in Settings.
 - Local-only operation with no telemetry or upload service.
 
 ## Quick start
@@ -88,6 +89,9 @@ named by the label before it, and hovering the Reset, Clear and Browse buttons s
 Settings and the tray menu follow the Windows app theme (dark or light) and change live when
 you switch it; **Color theme** in Settings can force light or dark. In a high-contrast theme
 RustShot uses the system colours.
+
+**Português (Brasil):** a interface inteira também está em português do Brasil. O RustShot usa o
+idioma do Windows e, se preferir, **Idioma** nas Configurações troca na hora.
 
 ## Region editor
 
@@ -131,6 +135,8 @@ Supported settings include:
 - window snapping in the region selector (on by default);
 - the colour theme of Settings and the tray menu: follow Windows (default), light, or dark (`theme` in
   `config.toml`);
+- the interface language: automatic from the Windows display language (default), English, or
+  Português (Brasil) (`language` = `"auto"`, `"en"` or `"pt-BR"` in `config.toml`);
 - letting the region selector cover all displays so one selection can span monitors (off by default);
 - optionally copying screenshots as a file too (a checkbox in Settings, `clipboard_include_file` in
   `config.toml`, off by default);
