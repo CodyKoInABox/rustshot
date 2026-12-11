@@ -8,6 +8,11 @@ internal Rust library crate.
 
 ### Added
 
+- Editor keyboard: **Ctrl+C**, **Ctrl+S** and **Ctrl+P** copy, save and print (they did nothing
+  before), **Ctrl+Shift+Z** redoes, and the **arrow keys** nudge the selected object by 1 px
+  (10 px with Shift) or, with the crop tool, move the captured region.
+- The pointer over the crop rectangle and over object handles now shows matching resize and move
+  cursors instead of always a crosshair.
 - Optional **Launch at Windows startup**. Turn it on in Settings or with the checkable
   "Launch at Windows startup" tray menu item. It is off by default and uses the per-user
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry, so it needs no administrator
@@ -69,6 +74,10 @@ internal Rust library crate.
 
 ### Fixed
 
+- Clicking an object with the Select tool no longer makes every annotation disappear from the
+  editor until the next edit (the export was always correct).
+- A pointer image Windows cannot describe (some hidden or custom cursors) no longer aborts the
+  whole capture with "failed to inspect the native cursor image"; the capture is taken without it.
 - Left-clicking the tray icon could open the tray menu and start a capture at the same time.
 - Copied screenshots now paste correctly in more apps
   ([#5](https://github.com/CodyKoInABox/rustshot/issues/5)). The clipboard now carries a real PNG

@@ -155,7 +155,10 @@ fn composite_cursor(frame: Frame) -> Result<Frame> {
         ..Default::default()
     };
     // SAFETY: `cursor` has the documented size and remains writable for the call.
-    unsafe { GetCursorInfo(&mut cursor) }.context("failed to read the native cursor image")?;
+    // The pointer is a nicety: when Windows cannot describe it, capture without it.
+    if unsafe { GetCursorInfo(&mut cursor) }.is_err() {
+        return Ok(frame);
+    }
     if cursor.flags.0 & CURSOR_SHOWING.0 == 0 || cursor.hCursor.is_invalid() {
         return Ok(frame);
     }
@@ -170,8 +173,11 @@ fn composite_cursor(frame: Frame) -> Result<Frame> {
 fn draw_cursor(frame: Frame, cursor: HICON, screen: POINT) -> Result<Frame> {
     let mut icon = ICONINFO::default();
     // SAFETY: the cursor handle is valid for this call and `icon` is writable.
-    unsafe { GetIconInfo(cursor, &mut icon) }
-        .context("failed to inspect the native cursor image")?;
+    // Hidden or custom pointers sometimes cannot be inspected; that must not
+    // fail the whole capture.
+    if unsafe { GetIconInfo(cursor, &mut icon) }.is_err() {
+        return Ok(frame);
+    }
     let icon = OwnedIconInfo(icon);
 
     let hotspot_x = i64::from(icon.0.xHotspot);
