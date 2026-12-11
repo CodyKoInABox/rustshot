@@ -110,6 +110,10 @@ internal Rust library crate.
 
 ### Fixed
 
+- The region overlay no longer risks showing an unpainted (black or white) window for a moment
+  when it opens: the dimmed screenshot is now painted in the same call that shows the window,
+  instead of waiting for the event loop's first redraw message. This needs a look on real Windows
+  (the compositor cannot be observed under Wine).
 - A drawing helper no longer panics when asked to fill a rectangle that lies entirely off the
   right edge of the screen.
 - On high-DPI displays the editor's resize handles, their hit areas, the tooltips and the
