@@ -68,6 +68,11 @@ RustShot starts in the system tray. The default shortcuts are:
 | `Ctrl+Shift+F10` | Select and edit a region |
 | `Ctrl+Shift+F11` | Capture and save the current monitor |
 
+An optional third shortcut, **Repeat last region**, captures the area you selected last time again
+with no overlay, using the same copy and save settings as a region capture. It is off until you set
+one in **Settings > Keyboard shortcuts**; the tray menu item of the same name works either way.
+RustShot remembers the region in memory only, so it starts empty after a restart.
+
 The first time RustShot starts it shows a one-time tray notification with your shortcuts. The tray
 tooltip shows your current shortcuts. Left-clicking the tray icon starts a region capture
 by default; **Settings** can change that to a full-screen capture or to opening the tray menu.
@@ -114,7 +119,7 @@ application configuration directory. Screenshots are never included in logs.
 
 Supported settings include:
 
-- independent full-screen and region shortcuts;
+- independent full-screen and region shortcuts, plus an optional repeat-last-region shortcut;
 - current-monitor or virtual-desktop capture;
 - optional cursor inclusion;
 - PNG compression and JPEG quality;

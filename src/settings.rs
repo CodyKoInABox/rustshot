@@ -81,6 +81,8 @@ const IDC_REGION_RESET: i32 = 1020;
 const IDC_SHORTCUT_HINT: i32 = 1021;
 const IDC_CLIPBOARD_FILE: i32 = 1022;
 const IDC_SNAP_TO_WINDOWS: i32 = 1023;
+const IDC_REPEAT_SHORTCUT: i32 = 1024;
+const IDC_REPEAT_CLEAR: i32 = 1025;
 const BN_CLICKED_CODE: u32 = 0;
 const FOCUS_NOTIFICATIONS: [u32; 3] = [3, 6, 0x100];
 const WARNING_COLOR: COLORREF = COLORREF(0x0020_20b0);
@@ -156,11 +158,13 @@ const VK_OEM_6: u32 = 0xdd;
 const VK_OEM_7: u32 = 0xde;
 const VK_PLAY: u32 = 0xfa;
 
-const INTERACTIVE_CONTROLS: [i32; 19] = [
+const INTERACTIVE_CONTROLS: [i32; 21] = [
     IDC_FULLSCREEN_SHORTCUT,
     IDC_FULLSCREEN_RESET,
     IDC_REGION_SHORTCUT,
     IDC_REGION_RESET,
+    IDC_REPEAT_SHORTCUT,
+    IDC_REPEAT_CLEAR,
     IDC_AUTOSAVE_DIRECTORY,
     IDC_BROWSE_DIRECTORY,
     IDC_IMAGE_FORMAT,
@@ -445,6 +449,13 @@ unsafe fn settings_dialog_proc_inner(
                     refresh_shortcut_hint(hwnd, state);
                     1
                 }
+                IDC_REPEAT_CLEAR => {
+                    // The repeat shortcut is off by default: empty means unset.
+                    let _ = set_text(hwnd, IDC_REPEAT_SHORTCUT, "");
+                    (*state).notice = None;
+                    refresh_shortcut_hint(hwnd, state);
+                    1
+                }
                 IDC_RESTORE_DEFAULTS => {
                     (*state).notice = None;
                     let restored = apply_config_to_controls(hwnd, &Config::default())
@@ -531,7 +542,7 @@ unsafe fn submit_settings(hwnd: HWND, state: *mut DialogState) -> isize {
         Err(error) => {
             if matches!(
                 error.control_id,
-                IDC_FULLSCREEN_SHORTCUT | IDC_REGION_SHORTCUT
+                IDC_FULLSCREEN_SHORTCUT | IDC_REGION_SHORTCUT | IDC_REPEAT_SHORTCUT
             ) {
                 (*state).notice = Some(error.inline_message());
                 refresh_shortcut_hint(hwnd, state);
@@ -742,6 +753,7 @@ fn shortcut_message(
     notice: Option<&str>,
     fullscreen: Option<&Shortcut>,
     region: Option<&Shortcut>,
+    repeat: Option<&Shortcut>,
 ) -> (String, bool) {
     if let Some(notice) = notice {
         return (notice.to_owned(), true);
@@ -752,6 +764,17 @@ fn shortcut_message(
                 format!(
                     "Both shortcuts are {}. Choose a different combination for one of them.",
                     fullscreen.display_label()
+                ),
+                true,
+            );
+        }
+    }
+    if let Some(repeat) = repeat {
+        if Some(repeat) == fullscreen || Some(repeat) == region {
+            return (
+                format!(
+                    "{} is already used by another RustShot shortcut. Choose a different combination.",
+                    repeat.display_label()
                 ),
                 true,
             );
@@ -770,6 +793,7 @@ unsafe fn refresh_shortcut_hint(hwnd: HWND, state: *mut DialogState) {
         (*state).notice.as_deref(),
         parse(IDC_FULLSCREEN_SHORTCUT).as_ref(),
         parse(IDC_REGION_SHORTCUT).as_ref(),
+        parse(IDC_REPEAT_SHORTCUT).as_ref(),
     );
     (*state).warning = warning;
     let _ = set_text(hwnd, IDC_SHORTCUT_HINT, &message);
@@ -790,7 +814,12 @@ fn rejected_shortcut_notice(hwnd: HWND, offender: Option<&Shortcut>) -> (String,
             .and_then(|text| Shortcut::from_label(&text).ok())
             .is_some_and(|shortcut| shortcut == *offender)
     };
-    let focus = if holds(IDC_REGION_SHORTCUT) && !holds(IDC_FULLSCREEN_SHORTCUT) {
+    let focus = if holds(IDC_REPEAT_SHORTCUT)
+        && !holds(IDC_FULLSCREEN_SHORTCUT)
+        && !holds(IDC_REGION_SHORTCUT)
+    {
+        IDC_REPEAT_SHORTCUT
+    } else if holds(IDC_REGION_SHORTCUT) && !holds(IDC_FULLSCREEN_SHORTCUT) {
         IDC_REGION_SHORTCUT
     } else {
         IDC_FULLSCREEN_SHORTCUT
@@ -806,12 +835,16 @@ fn rejected_shortcut_notice(hwnd: HWND, offender: Option<&Shortcut>) -> (String,
 
 unsafe fn focused_shortcut_control(dialog: HWND) -> Option<(HWND, i32)> {
     let focused = GetFocus();
-    [IDC_FULLSCREEN_SHORTCUT, IDC_REGION_SHORTCUT]
-        .into_iter()
-        .find_map(|control_id| {
-            let edit = GetDlgItem(Some(dialog), control_id).ok()?;
-            (edit == focused).then_some((edit, control_id))
-        })
+    [
+        IDC_FULLSCREEN_SHORTCUT,
+        IDC_REGION_SHORTCUT,
+        IDC_REPEAT_SHORTCUT,
+    ]
+    .into_iter()
+    .find_map(|control_id| {
+        let edit = GetDlgItem(Some(dialog), control_id).ok()?;
+        (edit == focused).then_some((edit, control_id))
+    })
 }
 
 unsafe fn record_shortcut_key(
@@ -1042,6 +1075,7 @@ fn initialize_controls(hwnd: HWND, config: &Config) -> Result<()> {
     )?;
     install_shortcut_recorder(hwnd, IDC_FULLSCREEN_SHORTCUT)?;
     install_shortcut_recorder(hwnd, IDC_REGION_SHORTCUT)?;
+    install_shortcut_recorder(hwnd, IDC_REPEAT_SHORTCUT)?;
     apply_config_to_controls(hwnd, config)
 }
 
@@ -1049,6 +1083,7 @@ fn apply_config_to_controls(hwnd: HWND, config: &Config) -> Result<()> {
     let values = SettingsValues::from_config(config);
     set_text(hwnd, IDC_FULLSCREEN_SHORTCUT, &values.fullscreen_shortcut)?;
     set_text(hwnd, IDC_REGION_SHORTCUT, &values.region_shortcut)?;
+    set_text(hwnd, IDC_REPEAT_SHORTCUT, &values.repeat_shortcut)?;
     set_path(hwnd, IDC_AUTOSAVE_DIRECTORY, &values.autosave_directory)?;
     set_combo_selection(hwnd, IDC_IMAGE_FORMAT, values.image_format_index)?;
     set_text(hwnd, IDC_JPEG_QUALITY, &values.jpeg_quality)?;
@@ -1091,6 +1126,8 @@ fn read_settings_values(hwnd: HWND, current: &Config) -> Result<SettingsValues> 
         .context("could not read the full-screen shortcut")?;
     let region_shortcut =
         read_text(hwnd, IDC_REGION_SHORTCUT).context("could not read the region shortcut")?;
+    let repeat_shortcut =
+        read_text(hwnd, IDC_REPEAT_SHORTCUT).context("could not read the repeat shortcut")?;
     let autosave_directory = PathBuf::from(OsString::from_wide(&read_text_wide(
         hwnd,
         IDC_AUTOSAVE_DIRECTORY,
@@ -1108,6 +1145,7 @@ fn read_settings_values(hwnd: HWND, current: &Config) -> Result<SettingsValues> 
     Ok(SettingsValues {
         fullscreen_shortcut,
         region_shortcut,
+        repeat_shortcut,
         autosave_directory,
         image_format_index: combo_selection(hwnd, IDC_IMAGE_FORMAT)?,
         jpeg_quality,
@@ -1130,6 +1168,8 @@ fn read_settings_values(hwnd: HWND, current: &Config) -> Result<SettingsValues> 
 struct SettingsValues {
     fullscreen_shortcut: String,
     region_shortcut: String,
+    /// Empty when the optional shortcut is off.
+    repeat_shortcut: String,
     autosave_directory: PathBuf,
     image_format_index: usize,
     jpeg_quality: String,
@@ -1152,6 +1192,11 @@ impl SettingsValues {
         Self {
             fullscreen_shortcut: config.fullscreen_shortcut.display_label(),
             region_shortcut: config.region_shortcut.display_label(),
+            repeat_shortcut: config
+                .repeat_region_shortcut
+                .as_ref()
+                .map(Shortcut::display_label)
+                .unwrap_or_default(),
             autosave_directory: config.autosave_directory.clone(),
             image_format_index: usize::from(config.image_format == ScreenshotFormat::Jpeg),
             jpeg_quality: config.jpeg_quality.to_string(),
@@ -1192,6 +1237,19 @@ impl SettingsValues {
                 format!("Region shortcut is invalid.\n\n{error}"),
             )
         })?;
+        let repeat_region_shortcut = match self.repeat_shortcut.trim() {
+            "" => None,
+            label => Some(Shortcut::from_label(label).map_err(|error| {
+                SettingsInputError::new(
+                    IDC_REPEAT_SHORTCUT,
+                    format!(
+                        "Repeat-region shortcut is invalid.
+
+{error}"
+                    ),
+                )
+            })?),
+        };
         let jpeg_quality = self.jpeg_quality.trim().parse::<u8>().map_err(|_| {
             SettingsInputError::new(
                 IDC_JPEG_QUALITY,
@@ -1244,6 +1302,7 @@ impl SettingsValues {
             config_version: CURRENT_CONFIG_VERSION,
             fullscreen_shortcut,
             region_shortcut,
+            repeat_region_shortcut,
             autosave_directory: self.autosave_directory,
             image_format,
             jpeg_quality,
@@ -1266,6 +1325,7 @@ impl SettingsValues {
                 ConfigValidationError::InvalidShortcut { binding, .. } => match binding {
                     ShortcutBinding::Fullscreen => IDC_FULLSCREEN_SHORTCUT,
                     ShortcutBinding::Region => IDC_REGION_SHORTCUT,
+                    ShortcutBinding::RepeatRegion => IDC_REPEAT_SHORTCUT,
                 },
                 ConfigValidationError::DuplicateShortcuts { .. } => IDC_REGION_SHORTCUT,
                 ConfigValidationError::InvalidJpegQuality(_) => IDC_JPEG_QUALITY,
@@ -1315,6 +1375,7 @@ impl std::error::Error for SettingsInputError {}
 struct ControlSnapshot {
     fullscreen_shortcut: Vec<u16>,
     region_shortcut: Vec<u16>,
+    repeat_shortcut: Vec<u16>,
     autosave_directory: Vec<u16>,
     jpeg_quality: Vec<u16>,
     image_format: isize,
@@ -1334,6 +1395,7 @@ fn read_snapshot(hwnd: HWND) -> Result<ControlSnapshot> {
     Ok(ControlSnapshot {
         fullscreen_shortcut: read_text_wide(hwnd, IDC_FULLSCREEN_SHORTCUT)?,
         region_shortcut: read_text_wide(hwnd, IDC_REGION_SHORTCUT)?,
+        repeat_shortcut: read_text_wide(hwnd, IDC_REPEAT_SHORTCUT)?,
         autosave_directory: read_text_wide(hwnd, IDC_AUTOSAVE_DIRECTORY)?,
         jpeg_quality: read_text_wide(hwnd, IDC_JPEG_QUALITY)?,
         image_format: unsafe {
@@ -1696,6 +1758,11 @@ fn settings_spec() -> Spec {
                         fixed(IDC_REGION_RESET, Kind::Button, "Reset", RESET_WIDTH),
                     ]),
                     Row(vec![
+                        label("Repeat last regio&n:"),
+                        fill(IDC_REPEAT_SHORTCUT, Kind::Edit(recorder), ""),
+                        fixed(IDC_REPEAT_CLEAR, Kind::Button, "Clear", RESET_WIDTH),
+                    ]),
+                    Row(vec![
                         indent(),
                         fill(IDC_SHORTCUT_HINT, Kind::Hint(2), SHORTCUT_HELP),
                     ]),
@@ -1989,6 +2056,7 @@ mod tests {
             config_version: CURRENT_CONFIG_VERSION,
             fullscreen_shortcut: Shortcut::new("alt+F8").unwrap(),
             region_shortcut: Shortcut::new("control+shift+KeyR").unwrap(),
+            repeat_region_shortcut: Some(Shortcut::new("control+alt+shift+F12").unwrap()),
             autosave_directory: PathBuf::from(r"C:\Capturas\área com espaços"),
             image_format: ScreenshotFormat::Jpeg,
             jpeg_quality: 73,
@@ -2026,17 +2094,52 @@ mod tests {
     fn shortcut_hint_prefers_notice_then_duplicates_then_instructions() {
         let a = Shortcut::new("control+shift+F10").unwrap();
         let b = Shortcut::new("control+shift+F11").unwrap();
-        let (text, warning) = shortcut_message(None, Some(&a), Some(&b));
+        let (text, warning) = shortcut_message(None, Some(&a), Some(&b), None);
         assert_eq!(text, SHORTCUT_HELP);
         assert!(!warning);
 
-        let (text, warning) = shortcut_message(None, Some(&a), Some(&a));
+        let (text, warning) = shortcut_message(None, Some(&a), Some(&a), None);
         assert!(text.contains("Ctrl+Shift+F10") && warning, "{text}");
 
         assert_eq!(
-            shortcut_message(Some("note"), Some(&a), Some(&a)),
+            shortcut_message(Some("note"), Some(&a), Some(&a), None),
             ("note".to_owned(), true)
         );
+    }
+
+    #[test]
+    fn repeat_shortcut_is_empty_by_default_and_a_clash_is_called_out() {
+        let values = SettingsValues::from_config(&Config::default());
+        assert_eq!(values.repeat_shortcut, "");
+        let saved = values.clone().into_config().expect("valid settings");
+        assert_eq!(saved.repeat_region_shortcut, None);
+
+        let mut blank = values.clone();
+        blank.repeat_shortcut = "   ".to_owned();
+        assert_eq!(blank.into_config().unwrap().repeat_region_shortcut, None);
+
+        let mut clash = values;
+        clash.repeat_shortcut = clash.region_shortcut.clone();
+        let error = clash
+            .into_config()
+            .expect_err("clashes with the region shortcut");
+        assert!(matches!(
+            error.control_id,
+            IDC_REGION_SHORTCUT | IDC_REPEAT_SHORTCUT
+        ));
+
+        let a = Shortcut::new("control+shift+F10").unwrap();
+        let b = Shortcut::new("control+shift+F11").unwrap();
+        let (text, warning) = shortcut_message(None, Some(&a), Some(&b), Some(&b));
+        assert!(warning && text.contains("Ctrl+Shift+F11"), "{text}");
+    }
+
+    #[test]
+    fn invalid_repeat_shortcut_focuses_its_own_field() {
+        let mut values = SettingsValues::from_config(&Config::default());
+        values.repeat_shortcut = "not a shortcut".to_owned();
+        let error = values.into_config().expect_err("must be rejected");
+        assert_eq!(error.control_id, IDC_REPEAT_SHORTCUT);
     }
 
     #[test]
