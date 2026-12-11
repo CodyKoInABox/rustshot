@@ -8,6 +8,18 @@ internal Rust library crate.
 
 ### Added
 
+- **Dark mode** for Settings and the tray menu. They follow the Windows app theme
+  (Settings > Personalization > Colors) and switch live when it changes. A new **Color theme**
+  setting (`theme` = `"system"`, `"light"` or `"dark"` in `config.toml`, omitted while it is the default
+  "follow Windows") can force either. It dark-themes the title bar, background, text, fields,
+  buttons and scroll bar, and the tray menu where Windows allows it (1809 or newer). Older builds,
+  and high-contrast themes, keep the standard system look. It adds no crate and does no work
+  until Settings opens or the tray menu is shown. The system message boxes (errors, confirmations)
+  and Notepad (for diagnostics) stay light; Windows does not theme them.
+- **Settings accessibility**: focus rectangles and the underlined Alt letters are always shown,
+  fields are tied to their labels (checked by tests), screen readers are told when a shortcut
+  field or the shortcut hint changes, and the Reset, Clear, Browse, Restore defaults buttons and
+  shortcut fields have hover text.
 - **The region can be resized while editing.** The Select tool (and the Crop tool) now show
   resize handles on the capture region; drag a corner or edge to grow or shrink it, with a live
   size readout. Region changes go through undo and redo in order with your annotations.
@@ -81,6 +93,12 @@ internal Rust library crate.
   touches the top of the screen. Formatting it no longer allocates on every drag frame.
 - The editor toolbar shows thin dividers between its tool, history, style and output groups, and
   dims the Undo and Redo icons when there is nothing to undo or redo.
+- Saving a PNG at the default and best compression settings now uses every core (up to 8): the
+  image is filtered and compressed in horizontal bands in parallel and joined into one standard
+  zlib stream. File sizes are within 1% of before (usually 0.1–1.5% smaller) and the files read in
+  every PNG decoder. On a 3840x2160 screenshot under Wine on an 8-thread Linux box it took
+  72 ms instead of 502 ms (mixed content) and 20 ms instead of 99 ms (a UI shot). On Windows CI
+  it is in the `Performance` job summary. Fast mode is unchanged.
 - The clipboard is now owned by a small hidden window on its own thread instead of the editor
   window, so clipboard data does not depend on the editor's lifetime.
 - The Settings dialog is regrouped into General, Keyboard shortcuts, Capture, and Saving and image
@@ -121,6 +139,10 @@ internal Rust library crate.
 - The region overlay now keeps its window exactly over the captured pixels when Windows rescales or
   moves it because of a DPI change (a monitor with a different scale), instead of letting the
   selection drift from the screenshot.
+- The region overlay no longer risks showing an unpainted (black or white) window for a moment
+  when it opens: the dimmed screenshot is now painted in the same call that shows the window,
+  instead of waiting for the event loop's first redraw message. This needs a look on real Windows
+  (the compositor cannot be observed under Wine).
 - A drawing helper no longer panics when asked to fill a rectangle that lies entirely off the
   right edge of the screen.
 - On high-DPI displays the editor's resize handles, their hit areas, the tooltips and the

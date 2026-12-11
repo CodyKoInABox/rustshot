@@ -37,10 +37,20 @@ captured pixels and clipboard contents are never logged.
 ## Modules
 
 - `config`: validated, atomically persisted settings, editor preferences, and shortcut parsing.
+- `platform/windows/theme`: the dark theme. A pure `resolve` picks the look from the setting, the
+  Windows app mode (`AppsUseLightTheme) and high contrast; the glue sets the title bar
+  (DWMWA_USE_IMMERSIVE_DARK_MODE), per-control themes (`DarkMode_Explorer`, `DarkMode_CFD`), WM_CTLCOLOR*
+  brushes, and the tray menu mode (uxtheme ordinals 135/136, looked up at runtime). Every call fails
+  soft, Windows before 1809 and high contrast stay standard, and the standard look touches nothing.
+  It runs only when Settings opens, on WM_SETTINGCHANGE inside it, and when the tray menu is shown.
 - `frame`: an owned RGBA image with a physical-pixel desktop origin and safe crop operations.
 - `annotation`: editable vector objects, inverse-command history, hit testing, system-font text,
   secure raster effects, and flattening.
 - `encode`: PNG/JPEG encoding and collision-safe, atomic output writes.
+- `png_parallel`: the default and best PNG writer. It filters and deflates bands of rows on
+  several threads, ends each band with a sync flush, and joins them into a single zlib stream
+  (Adler-32 combined), so the output is a standard PNG. Fast mode and the clipboard PNG still use
+  the png crate's fdeflate path.
 - `platform/windows/capture`: monitor and virtual-desktop capture.
 - `snap`: platform-independent window snapping. It clips a z-ordered window list to the captured
   frame, answers "topmost window under this point", and tracks the hover/click/drag state.

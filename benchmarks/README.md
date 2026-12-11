@@ -140,6 +140,10 @@ cargo run --release --example perf_bench              # all resolutions
 cargo run --release --example perf_bench -- 4K --markdown
 ```
 
+`examples/png_bench.rs` compares the PNG writers on a directory of raw RGB files, such as
+real screenshots and photos, because synthetic gradients say little about compression
+(`cargo run --release --example png_bench -- <dir> [width height] [filter]`).
+
 The informational `Performance` workflow (`.github/workflows/perf.yml`) builds the release
 executable on `windows-latest` and writes its size plus a `--quick` benchmark run to the job
 summary for every pull request and push to `main`. Shared runners are noisy, so treat those

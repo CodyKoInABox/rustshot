@@ -6,4 +6,5 @@ pub mod capture;
 pub mod clipboard;
 pub mod clock;
 pub mod print;
+pub mod theme;
 pub mod windows_list;

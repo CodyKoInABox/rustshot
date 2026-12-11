@@ -182,11 +182,7 @@ impl Overlay {
             anyhow::anyhow!("could not create the region selection surface: {error}")
         })?;
 
-        window.set_visible(true);
-        window.focus_window();
-        window.request_redraw();
-
-        Ok(Self {
+        let mut overlay = Self {
             window,
             _context: context,
             surface,
@@ -206,7 +202,17 @@ impl Overlay {
             spare_ops: Vec::new(),
             snap: SnapState::new(snap),
             realign_attempts: 0,
-        })
+        };
+
+        // A GDI-presented window has no content until the first present (a hidden window's
+        // device context is clipped away, so presenting before showing is lost). Show it and
+        // paint the dimmed screenshot in the same call, before returning to the event loop, so
+        // the compositor's first frame of the window already has the picture instead of the
+        // unpainted window the event loop would otherwise show until its first redraw message.
+        overlay.window.set_visible(true);
+        overlay.window.focus_window();
+        overlay.draw()?;
+        Ok(overlay)
     }
 
     /// Puts the window back over the captured area if Windows moved or resized it.
