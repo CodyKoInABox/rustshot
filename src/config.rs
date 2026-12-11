@@ -64,6 +64,11 @@ pub struct Config {
     /// into Explorer or a file-attachment field works. Off by default because
     /// some apps prefer a file over the image and paste an attachment instead.
     pub clipboard_include_file: bool,
+    /// Highlight the window under the pointer in the region overlay so a single click selects it.
+    /// Omitted from the file while it has the default value (on) so older releases can still
+    /// read the file.
+    #[serde(skip_serializing_if = "is_true")]
+    pub snap_to_windows: bool,
     /// Tool restored when the next region editor opens.
     pub last_editor_tool: EditorTool,
     /// Opaque annotation color restored by the region editor.
@@ -82,6 +87,10 @@ pub struct Config {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 impl Config {
@@ -244,6 +253,7 @@ impl Default for Config {
             region_auto_copy: false,
             region_autosave: false,
             clipboard_include_file: false,
+            snap_to_windows: true,
             last_editor_tool: EditorTool::default(),
             editor_color: RgbColor::default(),
             editor_stroke_width: 1,
@@ -869,6 +879,7 @@ mod tests {
             region_auto_copy: true,
             region_autosave: true,
             clipboard_include_file: true,
+            snap_to_windows: false,
             last_editor_tool: EditorTool::Callout,
             editor_color: RgbColor::new(12, 34, 56),
             editor_stroke_width: 3,
@@ -896,6 +907,25 @@ mod tests {
         );
         let decoded: Config = toml::from_str(&serialized).expect("deserializes");
         assert_eq!(decoded.tray_left_click, TrayLeftClick::FullScreen);
+    }
+
+    #[test]
+    fn window_snapping_is_on_by_default_and_only_written_when_turned_off() {
+        assert!(Config::default().snap_to_windows);
+        let serialized = toml::to_string_pretty(&Config::default()).expect("serializes");
+        assert!(!serialized.contains("snap_to_windows"), "{serialized}");
+
+        let mut config = Config::default();
+        config.snap_to_windows = false;
+        let serialized = toml::to_string_pretty(&config).expect("serializes");
+        assert!(
+            serialized.contains("snap_to_windows = false"),
+            "{serialized}"
+        );
+        let decoded: Config = toml::from_str(&serialized).expect("deserializes");
+        assert!(!decoded.snap_to_windows);
+        let decoded: Config = toml::from_str("").expect("empty file uses defaults");
+        assert!(decoded.snap_to_windows);
     }
 
     #[test]
