@@ -56,6 +56,10 @@ captured pixels and clipboard contents are never logged.
   controls are created at runtime from a declarative `layout::Spec` (no resource template), so
   sizes follow the message font and window DPI. `settings/native` holds the Win32 plumbing: the
   in-memory dialog template, per-window DPI and font handling, and `WM_DPICHANGED` relayout.
+- `platform/windows/balloon`: one-off tray balloon notifications through Shell_NotifyIcon. The
+  tray crate owns the icon and exposes no balloons, so the icon id is found by trying the few ids
+  its counter hands out; no WinRT toast.
+- `menu_icons`: 16x16 tray menu icons drawn in code.
 - `layout`: pure, unit-tested dialog layout engine (dialog units, groups, rows, tab order,
   mnemonics) with no Windows dependency.
 - `app`: tray lifecycle, workers, automatic region actions, preference persistence, and exports.

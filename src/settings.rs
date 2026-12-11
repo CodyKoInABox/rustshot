@@ -79,6 +79,7 @@ const IDC_TRAY_LEFT_CLICK: i32 = 1018;
 const IDC_FULLSCREEN_RESET: i32 = 1019;
 const IDC_REGION_RESET: i32 = 1020;
 const IDC_SHORTCUT_HINT: i32 = 1021;
+const IDC_CLIPBOARD_FILE: i32 = 1022;
 const BN_CLICKED_CODE: u32 = 0;
 const FOCUS_NOTIFICATIONS: [u32; 3] = [3, 6, 0x100];
 const WARNING_COLOR: COLORREF = COLORREF(0x0020_20b0);
@@ -154,7 +155,7 @@ const VK_OEM_6: u32 = 0xdd;
 const VK_OEM_7: u32 = 0xde;
 const VK_PLAY: u32 = 0xfa;
 
-const INTERACTIVE_CONTROLS: [i32; 17] = [
+const INTERACTIVE_CONTROLS: [i32; 18] = [
     IDC_FULLSCREEN_SHORTCUT,
     IDC_FULLSCREEN_RESET,
     IDC_REGION_SHORTCUT,
@@ -168,6 +169,7 @@ const INTERACTIVE_CONTROLS: [i32; 17] = [
     IDC_INCLUDE_CURSOR,
     IDC_REGION_AUTO_COPY,
     IDC_REGION_AUTOSAVE,
+    IDC_CLIPBOARD_FILE,
     IDC_LAUNCH_AT_STARTUP,
     IDC_TRAY_LEFT_CLICK,
     IDC_RESTORE_DEFAULTS,
@@ -1067,6 +1069,7 @@ fn apply_config_to_controls(hwnd: HWND, config: &Config) -> Result<()> {
     for (control_id, checked) in [
         (IDC_REGION_AUTO_COPY, values.region_auto_copy),
         (IDC_REGION_AUTOSAVE, values.region_autosave),
+        (IDC_CLIPBOARD_FILE, values.clipboard_include_file),
     ] {
         unsafe {
             CheckDlgButton(
@@ -1095,6 +1098,8 @@ fn read_settings_values(hwnd: HWND, current: &Config) -> Result<SettingsValues> 
     let region_auto_copy =
         unsafe { IsDlgButtonChecked(hwnd, IDC_REGION_AUTO_COPY) } == BST_CHECKED.0;
     let region_autosave = unsafe { IsDlgButtonChecked(hwnd, IDC_REGION_AUTOSAVE) } == BST_CHECKED.0;
+    let clipboard_include_file =
+        unsafe { IsDlgButtonChecked(hwnd, IDC_CLIPBOARD_FILE) } == BST_CHECKED.0;
 
     Ok(SettingsValues {
         fullscreen_shortcut,
@@ -1108,8 +1113,7 @@ fn read_settings_values(hwnd: HWND, current: &Config) -> Result<SettingsValues> 
         include_cursor,
         region_auto_copy,
         region_autosave,
-        // Not shown in the dialog yet; carried through unchanged.
-        clipboard_include_file: current.clipboard_include_file,
+        clipboard_include_file,
         last_editor_tool: current.last_editor_tool,
         editor_color: current.editor_color,
         editor_stroke_width: current.editor_stroke_width,
@@ -1312,6 +1316,7 @@ struct ControlSnapshot {
     include_cursor: u32,
     region_auto_copy: u32,
     region_autosave: u32,
+    clipboard_include_file: u32,
     launch_at_startup: u32,
 }
 
@@ -1351,6 +1356,7 @@ fn read_snapshot(hwnd: HWND) -> Result<ControlSnapshot> {
         include_cursor: unsafe { IsDlgButtonChecked(hwnd, IDC_INCLUDE_CURSOR) },
         region_auto_copy: unsafe { IsDlgButtonChecked(hwnd, IDC_REGION_AUTO_COPY) },
         region_autosave: unsafe { IsDlgButtonChecked(hwnd, IDC_REGION_AUTOSAVE) },
+        clipboard_include_file: unsafe { IsDlgButtonChecked(hwnd, IDC_CLIPBOARD_FILE) },
         launch_at_startup: unsafe { IsDlgButtonChecked(hwnd, IDC_LAUNCH_AT_STARTUP) },
     })
 }
@@ -1708,6 +1714,16 @@ fn settings_spec() -> Spec {
                         0,
                         Kind::Hint(1),
                         "Either automatic action finishes right after you select a region and skips the editor.",
+                    )]),
+                    Row(vec![fill(
+                        IDC_CLIPBOARD_FILE,
+                        Kind::Check,
+                        "Also copy as a file, for pastin&g into Explorer",
+                    )]),
+                    Row(vec![fill(
+                        0,
+                        Kind::Hint(1),
+                        "Some apps will attach the file instead of pasting the image.",
                     )]),
                 ],
             }),
