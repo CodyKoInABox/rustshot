@@ -93,6 +93,12 @@ internal Rust library crate.
   touches the top of the screen. Formatting it no longer allocates on every drag frame.
 - The editor toolbar shows thin dividers between its tool, history, style and output groups, and
   dims the Undo and Redo icons when there is nothing to undo or redo.
+- Saving a PNG at the default and best compression settings now uses every core (up to 8): the
+  image is filtered and compressed in horizontal bands in parallel and joined into one standard
+  zlib stream. File sizes are within 1% of before (usually 0.1–1.5% smaller) and the files read in
+  every PNG decoder. On a 3840x2160 screenshot under Wine on an 8-thread Linux box it took
+  72 ms instead of 502 ms (mixed content) and 20 ms instead of 99 ms (a UI shot). On Windows CI
+  it is in the `Performance` job summary. Fast mode is unchanged.
 - The clipboard is now owned by a small hidden window on its own thread instead of the editor
   window, so clipboard data does not depend on the editor's lifetime.
 - The Settings dialog is regrouped into General, Keyboard shortcuts, Capture, and Saving and image
