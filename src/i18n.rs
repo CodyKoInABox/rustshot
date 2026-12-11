@@ -247,6 +247,7 @@ messages! {
     ShortcutBadKey => ("That key cannot be used as a shortcut.", "Essa tecla não pode ser usada como atalho."),
     ErrFullscreenShortcut => ("Full-screen shortcut is invalid.\n\n{0}", "O atalho de tela inteira é inválido.\n\n{0}"),
     ErrRegionShortcut => ("Region shortcut is invalid.\n\n{0}", "O atalho de região é inválido.\n\n{0}"),
+    ErrRepeatShortcut => ("Repeat-region shortcut is invalid.\n\n{0}", "O atalho de repetir região é inválido.\n\n{0}"),
     ErrJpegQuality => ("JPEG quality must be a number from 1 to 100", "A qualidade JPEG deve ser um número de 1 a 100"),
     ErrSettingsInvalid => ("Settings are invalid.\n\n{0}", "As configurações são inválidas.\n\n{0}"),
     DiagTitle => ("RustShot diagnostics", "Diagnóstico do RustShot"),
@@ -278,6 +279,7 @@ messages! {
 /// The text of a message in the given language, falling back to English when it has no
 /// translation.
 #[must_use]
+#[inline(never)]
 pub fn text_in(language: Language, id: Msg) -> &'static str {
     let index = id as usize;
     match language {
@@ -297,6 +299,7 @@ pub fn text(id: Msg) -> &'static str {
 
 /// Fills the numbered placeholders ({0}, {1}, ...) of a message in the given language.
 #[must_use]
+#[inline(never)]
 pub fn format_in(language: Language, id: Msg, arguments: &[&str]) -> String {
     fill(text_in(language, id), arguments)
 }
@@ -307,6 +310,7 @@ pub fn format(id: Msg, arguments: &[&str]) -> String {
     format_in(language(), id, arguments)
 }
 
+#[inline(never)]
 fn fill(template: &str, arguments: &[&str]) -> String {
     let mut out = String::with_capacity(template.len() + 32);
     let mut rest = template;

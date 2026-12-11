@@ -558,7 +558,7 @@ unsafe fn settings_dialog_proc_inner(
                 let suggested = *(lparam.0 as *const RECT);
                 let dpi = u32::from((wparam.0 & 0xffff) as u16);
                 if let Err(error) = (*state).frame.dpi_changed(hwnd, dpi, suggested) {
-                    show_native_error(hwnd, "Settings UI failed", &format!("{error:#}"));
+                    show_native_error(hwnd, tr(Msg::ErrSettingsUi), &format!("{error:#}"));
                 }
             }
             1
@@ -1300,13 +1300,13 @@ impl SettingsValues {
             Shortcut::from_label(&self.fullscreen_shortcut).map_err(|error| {
                 SettingsInputError::new(
                     IDC_FULLSCREEN_SHORTCUT,
-                    format!("Full-screen shortcut is invalid.\n\n{error}"),
+                    i18n::format(Msg::ErrFullscreenShortcut, &[&error.to_string()]),
                 )
             })?;
         let region_shortcut = Shortcut::from_label(&self.region_shortcut).map_err(|error| {
             SettingsInputError::new(
                 IDC_REGION_SHORTCUT,
-                format!("Region shortcut is invalid.\n\n{error}"),
+                i18n::format(Msg::ErrRegionShortcut, &[&error.to_string()]),
             )
         })?;
         let repeat_region_shortcut = match self.repeat_shortcut.trim() {
@@ -1314,20 +1314,15 @@ impl SettingsValues {
             label => Some(Shortcut::from_label(label).map_err(|error| {
                 SettingsInputError::new(
                     IDC_REPEAT_SHORTCUT,
-                    format!(
-                        "Repeat-region shortcut is invalid.
-
-{error}"
-                    ),
+                    i18n::format(Msg::ErrRepeatShortcut, &[&error.to_string()]),
                 )
             })?),
         };
-        let jpeg_quality = self.jpeg_quality.trim().parse::<u8>().map_err(|_| {
-            SettingsInputError::new(
-                IDC_JPEG_QUALITY,
-                "JPEG quality must be a number from 1 to 100",
-            )
-        })?;
+        let jpeg_quality = self
+            .jpeg_quality
+            .trim()
+            .parse::<u8>()
+            .map_err(|_| SettingsInputError::new(IDC_JPEG_QUALITY, tr(Msg::ErrJpegQuality)))?;
         let image_format = match self.image_format_index {
             0 => ScreenshotFormat::Png,
             1 => ScreenshotFormat::Jpeg,
