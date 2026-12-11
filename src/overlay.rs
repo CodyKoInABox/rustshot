@@ -554,6 +554,19 @@ impl Overlay {
         }
 
         if self.editor.is_none() {
+            // While a region is being dragged out or a window is highlighted, F pins it
+            // where it is, without opening the editor.
+            if character_is(key, "f") && !self.modifiers.control_key() && !self.modifiers.alt_key()
+            {
+                if let Some(selection) = self.pending_selection().filter(|selection| {
+                    selection.width >= MIN_SELECTION_SIZE && selection.height >= MIN_SELECTION_SIZE
+                }) {
+                    return match self.crop_source(selection) {
+                        Ok(frame) => OverlayOutcome::Pin(frame),
+                        Err(error) => OverlayOutcome::Error(error.to_string()),
+                    };
+                }
+            }
             return OverlayOutcome::None;
         }
         if !matches!(
