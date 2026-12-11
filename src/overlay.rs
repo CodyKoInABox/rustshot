@@ -1,12 +1,15 @@
 //! Full-screen region selection and allocation-conscious annotation window.
 
+mod paint;
+
 use std::{mem::size_of, num::NonZeroU32, rc::Rc};
 
 use anyhow::{Context as _, Result};
+use paint::Clip;
 use rustshot::{
     annotation::{
-        draw_text_bgrx, measure_text, Annotation, AnnotationDocument, Bounds, Color, Point,
-        StrokeStyle,
+        draw_text_bgrx_clipped, measure_text, text_bgrx_bounds, Annotation, AnnotationDocument,
+        Bounds, Color, Point, StrokeStyle,
     },
     config::{EditorTool, RgbColor},
     frame::{Frame, PhysicalPoint, PhysicalRect},
@@ -89,6 +92,8 @@ enum BufferState {
     Unknown,
     /// The dimmed source, plus selection decorations inside this rectangle.
     Selection(Option<raster::Rect>),
+    /// The editor frame described by `Overlay::editor_ops`.
+    Editor,
 }
 
 /// Owns the temporary screen-sized window and one active edit session.
@@ -110,6 +115,11 @@ pub struct Overlay {
     /// Set when only a selection-phase pointer move requested the redraw, so
     /// presenting just the changed area is enough.
     damage_only: bool,
+    /// Display list of the editor frame in the buffer, diffed against the next
+    /// frame's to find the pixels to repaint (see the `paint` module).
+    editor_ops: Vec<paint::PaintOp>,
+    /// The display list before that, kept only to reuse its allocation.
+    spare_ops: Vec<paint::PaintOp>,
     /// Window snapping: the windows captured when the overlay opened plus hover/click state.
     snap: SnapState,
     /// How many times the window was put back on the captured area after Windows moved or
@@ -192,6 +202,8 @@ impl Overlay {
             hovered_item: None,
             buffer_state: BufferState::Unknown,
             damage_only: false,
+            editor_ops: Vec::new(),
+            spare_ops: Vec::new(),
             snap: SnapState::new(snap),
             realign_attempts: 0,
         })
@@ -315,7 +327,7 @@ impl Overlay {
                     || previous_hover != self.hovered_button
                     || previous_item != self.hovered_item;
                 if changed {
-                    self.damage_only = self.editor.is_none();
+                    self.damage_only = true;
                     self.window.request_redraw();
                 }
                 OverlayOutcome::None
@@ -335,7 +347,21 @@ impl Overlay {
                 is_synthetic: false,
                 ..
             } if event.state == ElementState::Pressed => {
-                self.handle_key(&event.logical_key, event.text.as_deref())
+                let draft_text = |overlay: &Self| {
+                    overlay
+                        .editor
+                        .as_ref()
+                        .and_then(|editor| editor.text_draft.as_ref())
+                        .map(|draft| draft.text.clone())
+                };
+                let before = draft_text(self);
+                let outcome = self.handle_key(&event.logical_key, event.text.as_deref());
+                let after = draft_text(self);
+                if before.is_some() && after.is_some() && before != after {
+                    // Typing redraws only the text box, so present just the changed area.
+                    self.damage_only = true;
+                }
+                outcome
             }
             _ => OverlayOutcome::None,
         }
@@ -512,6 +538,7 @@ impl Overlay {
             ui_scale: self.window.scale_factor(),
             popup: None,
             region_changes: Vec::new(),
+            presentation_revision: 0,
         })
     }
 
@@ -1002,109 +1029,27 @@ impl Overlay {
         };
 
         if let Some(editor) = &self.editor {
-            self.buffer_state = BufferState::Unknown;
-            let selection = editor
-                .crop_gesture
-                .as_ref()
-                .map_or(editor.selection, |gesture| gesture.preview);
-            // The committed frame overwrites its own area, so only dim around it.
-            let covered = if editor.crop_gesture.is_none() {
-                presentation_area(editor, width, height)
-            } else {
-                None
-            };
-            draw_dimmed_background(&mut buffer, &self.source, covered);
-            if editor.crop_gesture.is_some() {
-                blit_region_undimmed(&mut buffer, &self.source, selection);
-            }
-            blit_frame(
-                &mut buffer,
-                width,
-                height,
-                editor.presentation_frame(),
-                editor.selection.x,
-                editor.selection.y,
-            );
-            if let Some(gesture) = &editor.gesture {
-                draw_gesture_preview(&mut buffer, width, height, editor.selection, gesture);
-            }
-            if let Some(draft) = &editor.text_draft {
-                draw_text_draft(&mut buffer, width, height, editor.selection, draft);
-            }
-            draw_border(&mut buffer, width, height, selection, 0x00ffffff);
-            if matches!(editor.tool, Tool::Crop | Tool::Select) {
-                draw_resize_handles(
-                    &mut buffer,
-                    width,
-                    height,
-                    pixel_rect_bounds(selection),
-                    editor.handle_radius(),
-                );
-            }
-            let selected_bounds = editor
-                .gesture
-                .as_ref()
-                .and_then(|gesture| match &gesture.shape {
-                    GestureShape::Object { preview, .. } => Some(preview.bounds()),
-                    _ => None,
-                })
-                .or_else(|| {
-                    editor
-                        .selected
-                        .and_then(|index| editor.document.annotation(index))
-                        .map(Annotation::bounds)
-                });
-            if let Some(selected_bounds) = selected_bounds {
-                draw_object_selection(
-                    &mut buffer,
-                    width,
-                    height,
-                    editor.selection,
-                    selected_bounds,
-                    editor.handle_radius(),
-                );
-            }
-            if editor.crop_gesture.is_some() {
-                draw_dimensions(
-                    &mut buffer,
-                    width,
-                    height,
-                    selection,
-                    self.window.scale_factor(),
-                );
-            }
-            let layout = editor.toolbar_layout(width, height, self.window.scale_factor());
-            draw_toolbar(
-                &mut buffer,
-                width,
-                height,
+            let view = EditorView {
+                source: &self.source,
                 editor,
-                layout,
-                self.hovered_button,
-            );
-            let scale = self.window.scale_factor();
-            draw_shortcut_hints(
-                &mut buffer,
-                width,
-                height,
-                scale,
-                layout.background(),
-                shortcut_hints(editor),
-            );
-            if let Some(popup) = editor.popup_layout(width, height, scale) {
-                draw_popup(&mut buffer, width, height, editor, popup, self.hovered_item);
-            }
-            let tooltip_button = self.hovered_button.filter(|_| editor.popup.is_none());
-            if let Some(button) = tooltip_button {
-                draw_tooltip(
-                    &mut buffer,
-                    width,
-                    height,
-                    layout,
-                    button,
-                    button.tooltip(),
-                    scale,
-                );
+                hovered_button: self.hovered_button,
+                hovered_item: self.hovered_item,
+                scale: self.window.scale_factor(),
+            };
+            let previous_ops = (previous == BufferState::Editor).then_some(&self.editor_ops[..]);
+            let spare = std::mem::take(&mut self.spare_ops);
+            let (ops, damage) =
+                render_editor_frame(&mut buffer, width, height, &view, previous_ops, spare);
+            self.spare_ops = std::mem::replace(&mut self.editor_ops, ops);
+            self.buffer_state = BufferState::Editor;
+            if damage_only && previous == BufferState::Editor {
+                let damage: Vec<softbuffer::Rect> = damage
+                    .rects()
+                    .filter_map(|area| softbuffer_rect(clip_area(area)?))
+                    .collect();
+                return buffer
+                    .present_with_damage(&damage)
+                    .map_err(|error| anyhow::anyhow!("could not present the overlay: {error}"));
             }
         } else {
             let selection = pending;
@@ -1137,6 +1082,153 @@ impl Overlay {
     }
 }
 
+/// Everything the editor frame depends on besides the editor itself.
+struct EditorView<'a> {
+    source: &'a Frame,
+    editor: &'a Editor,
+    hovered_button: Option<ToolbarButton>,
+    hovered_item: Option<PopupItem>,
+    scale: f64,
+}
+
+/// Brings `buffer` up to date with the editor frame and returns the frame's
+/// display list plus the area repainted.
+///
+/// `previous` is the display list of what `buffer` holds, or `None` to
+/// repaint everything. Only pixels some changed drawing call touches are
+/// repainted, so a pen segment, hover change or shape preview costs about its
+/// own size instead of the screen. `spare` is reused for the new list.
+fn render_editor_frame(
+    buffer: &mut [u32],
+    width: u32,
+    height: u32,
+    view: &EditorView<'_>,
+    previous: Option<&[paint::PaintOp]>,
+    spare: Vec<paint::PaintOp>,
+) -> (Vec<paint::PaintOp>, paint::Damage) {
+    let ops = paint::record(spare, || paint_editor(buffer, width, height, view));
+    let Some(screen) = Clip::screen(width, height) else {
+        return (ops, paint::Damage::default());
+    };
+    let damage = match previous {
+        Some(previous) => paint::damage(previous, &ops).intersect(screen),
+        None => paint::Damage::everything(Some(screen)),
+    };
+    for area in damage.rects() {
+        paint::paint_clipped(area, || paint_editor(buffer, width, height, view));
+    }
+    (ops, damage)
+}
+
+/// The on-screen part of a clip as a buffer rectangle.
+fn clip_area(area: Clip) -> Option<raster::Rect> {
+    raster::Rect::from_edges_clipped(
+        i64::from(area.left),
+        i64::from(area.top),
+        i64::from(area.right),
+        i64::from(area.bottom),
+        usize::MAX,
+        usize::MAX,
+    )
+}
+
+/// Paints the whole editor frame through the drawing primitives, honouring the
+/// current paint mode (see the `paint` module).
+fn paint_editor(buffer: &mut [u32], width: u32, height: u32, view: &EditorView<'_>) {
+    let editor = view.editor;
+    let selection = editor
+        .crop_gesture
+        .as_ref()
+        .map_or(editor.selection, |gesture| gesture.preview);
+    // The committed frame overwrites its own area, so only dim around it.
+    let covered = if editor.crop_gesture.is_none() {
+        presentation_area(editor, width, height)
+    } else {
+        None
+    };
+    draw_dimmed_background(buffer, view.source, covered);
+    if editor.crop_gesture.is_some() {
+        blit_region_undimmed(buffer, view.source, selection);
+    }
+    blit_frame(
+        buffer,
+        width,
+        height,
+        editor.presentation_frame(),
+        editor.presentation_revision,
+        editor.selection.x,
+        editor.selection.y,
+    );
+    if let Some(gesture) = &editor.gesture {
+        draw_gesture_preview(buffer, width, height, editor.selection, gesture);
+    }
+    if let Some(draft) = &editor.text_draft {
+        draw_text_draft(buffer, width, height, editor.selection, draft);
+    }
+    draw_border(buffer, width, height, selection, 0x00ffffff);
+    if matches!(editor.tool, Tool::Crop | Tool::Select) {
+        draw_resize_handles(
+            buffer,
+            width,
+            height,
+            pixel_rect_bounds(selection),
+            editor.handle_radius(),
+        );
+    }
+    let selected_bounds = editor
+        .gesture
+        .as_ref()
+        .and_then(|gesture| match &gesture.shape {
+            GestureShape::Object { preview, .. } => Some(preview.bounds()),
+            _ => None,
+        })
+        .or_else(|| {
+            editor
+                .selected
+                .and_then(|index| editor.document.annotation(index))
+                .map(Annotation::bounds)
+        });
+    if let Some(selected_bounds) = selected_bounds {
+        draw_object_selection(
+            buffer,
+            width,
+            height,
+            editor.selection,
+            selected_bounds,
+            editor.handle_radius(),
+        );
+    }
+    if editor.crop_gesture.is_some() {
+        draw_dimensions(buffer, width, height, selection, view.scale);
+    }
+    let layout = editor.toolbar_layout(width, height, view.scale);
+    draw_toolbar(buffer, width, height, editor, layout, view.hovered_button);
+    let scale = view.scale;
+    draw_shortcut_hints(
+        buffer,
+        width,
+        height,
+        scale,
+        layout.background(),
+        shortcut_hints(editor),
+    );
+    if let Some(popup) = editor.popup_layout(width, height, scale) {
+        draw_popup(buffer, width, height, editor, popup, view.hovered_item);
+    }
+    let tooltip_button = view.hovered_button.filter(|_| editor.popup.is_none());
+    if let Some(button) = tooltip_button {
+        draw_tooltip(
+            buffer,
+            width,
+            height,
+            layout,
+            button,
+            button.tooltip(),
+            scale,
+        );
+    }
+}
+
 struct Editor {
     selection: PixelRect,
     frame: Frame,
@@ -1159,6 +1251,9 @@ struct Editor {
     popup: Option<PopupKind>,
     /// Capture-region changes, indexed by the marker ids in the document's history.
     region_changes: Vec<RegionChange>,
+    /// Bumped whenever `presentation_frame` may return different pixels, so
+    /// incremental repaints know to redraw it.
+    presentation_revision: u64,
 }
 
 /// One undoable change of the capture region.
@@ -1289,6 +1384,7 @@ impl Editor {
     }
 
     fn refresh_committed_preview(&mut self) -> Result<()> {
+        self.presentation_revision = self.presentation_revision.wrapping_add(1);
         if self.document.is_empty() {
             self.committed_preview = None;
             return Ok(());
@@ -1344,6 +1440,7 @@ impl Editor {
         // Starting an object drag drops the committed cache, so it must be rebuilt
         // even when the drag ended where it began (a plain click on an object).
         let had_manipulation_cache = self.manipulation_base.take().is_some();
+        self.presentation_revision = self.presentation_revision.wrapping_add(1);
         if changed || had_manipulation_cache {
             self.refresh_committed_preview()?;
         }
@@ -1427,6 +1524,7 @@ impl Editor {
         // Drop the full committed cache before producing the exclusion cache,
         // keeping object drags at two region-sized buffers instead of three.
         self.committed_preview = None;
+        self.presentation_revision = self.presentation_revision.wrapping_add(1);
         self.manipulation_base = match self.document.flatten_excluding(&self.frame, index) {
             Ok(frame) => Some(frame),
             Err(error) => {
@@ -1456,6 +1554,7 @@ impl Editor {
             return Ok(false);
         }
         let had_manipulation_cache = self.manipulation_base.take().is_some();
+        self.presentation_revision = self.presentation_revision.wrapping_add(1);
         if had_manipulation_cache && !self.document.is_empty() {
             self.refresh_committed_preview()?;
         }
@@ -2754,7 +2853,67 @@ fn pixel_rect_area(rect: PixelRect, width: usize, height: usize) -> Option<raste
 /// Dims the whole captured monitor into `buffer`, leaving `skip` untouched.
 fn draw_dimmed_background(buffer: &mut [u32], source: &Frame, skip: Option<raster::Rect>) {
     let (width, height) = source_area(source);
-    raster::dim_rgba_except(buffer, source.rgba(), width, height, skip, DIM_BRIGHTNESS);
+    let Some(screen) = Clip::screen(source.width(), source.height()) else {
+        return;
+    };
+    let skip_key = skip.map(|rect| (rect.x, rect.y, rect.width, rect.height));
+    if paint::record_op(Some(screen), false, ("dim", skip_key)) {
+        return;
+    }
+    let Some(area) = paint::clip().intersect(screen) else {
+        return;
+    };
+    if area == screen {
+        raster::dim_rgba_except(buffer, source.rgba(), width, height, skip, DIM_BRIGHTNESS);
+        return;
+    }
+    // Dim the clip minus `skip`: the bands above and below it, then beside it.
+    let Some(area) = clip_area(area) else {
+        return;
+    };
+    let skip = skip.and_then(|skip| {
+        let left = skip.x.max(area.x);
+        let top = skip.y.max(area.y);
+        let right = skip.right().min(area.right());
+        let bottom = skip.bottom().min(area.bottom());
+        (right > left && bottom > top).then(|| raster::Rect {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        })
+    });
+    let bands = match skip {
+        None => [Some(area), None, None, None],
+        Some(skip) => [
+            Some(raster::Rect {
+                height: skip.y - area.y,
+                ..area
+            }),
+            Some(raster::Rect {
+                y: skip.bottom(),
+                height: area.bottom() - skip.bottom(),
+                ..area
+            }),
+            Some(raster::Rect {
+                y: skip.y,
+                width: skip.x - area.x,
+                height: skip.height,
+                ..area
+            }),
+            Some(raster::Rect {
+                x: skip.right(),
+                y: skip.y,
+                width: area.right() - skip.right(),
+                height: skip.height,
+            }),
+        ],
+    };
+    for band in bands.into_iter().flatten() {
+        if band.width > 0 && band.height > 0 {
+            raster::dim_rgba_rect(buffer, source.rgba(), width, band, DIM_BRIGHTNESS);
+        }
+    }
 }
 
 /// The buffer area `blit_frame` overwrites with the editor's presentation frame.
@@ -2786,7 +2945,9 @@ fn draw_selection_phase(
 ) -> Option<raster::Rect> {
     let (width, height) = source_area(source);
     match previous {
-        BufferState::Unknown => draw_dimmed_background(buffer, source, None),
+        BufferState::Unknown | BufferState::Editor => {
+            draw_dimmed_background(buffer, source, None);
+        }
         BufferState::Selection(Some(area)) => {
             raster::dim_rgba_rect(buffer, source.rgba(), width, area, DIM_BRIGHTNESS);
         }
@@ -2825,23 +2986,76 @@ fn softbuffer_rect(rect: raster::Rect) -> Option<softbuffer::Rect> {
     })
 }
 
+/// Tile size, in pixels, of the recorded calls that show the region undimmed.
+const UNDIM_TILE: i32 = 64;
+
 fn blit_region_undimmed(buffer: &mut [u32], source: &Frame, region: PixelRect) {
-    let (width, height) = source_area(source);
-    if let Some(area) = pixel_rect_area(region, width, height) {
+    let (width, _) = source_area(source);
+    let bounds = Clip::from_edges(region.x, region.y, region.right(), region.bottom())
+        .zip(Clip::screen(source.width(), source.height()))
+        .and_then(|(region, screen)| region.intersect(screen));
+    if paint::is_recording() {
+        // Record fixed tiles rather than one call, so growing the region by a few
+        // pixels only changes (and repaints) the tiles along the moving edges.
+        let Some(bounds) = bounds else {
+            return;
+        };
+        for tile_top in
+            (bounds.top / UNDIM_TILE..=(bounds.bottom - 1) / UNDIM_TILE).map(|row| row * UNDIM_TILE)
+        {
+            for tile_left in (bounds.left / UNDIM_TILE..=(bounds.right - 1) / UNDIM_TILE)
+                .map(|column| column * UNDIM_TILE)
+            {
+                let tile = Clip::from_rect(tile_left, tile_top, UNDIM_TILE, UNDIM_TILE)
+                    .and_then(|tile| tile.intersect(bounds));
+                if let Some(tile) = tile {
+                    let key = ("undim", tile.left, tile.top, tile.right, tile.bottom);
+                    paint::record_op(Some(tile), false, key);
+                }
+            }
+        }
+        return;
+    }
+    let Some(area) = bounds.and_then(|bounds| paint::clip().intersect(bounds)) else {
+        return;
+    };
+    if let Some(area) = clip_area(area) {
         raster::copy_rgba_rect(buffer, source.rgba(), width, area);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn blit_frame(
     buffer: &mut [u32],
     target_width: u32,
     target_height: u32,
     source: &Frame,
+    revision: u64,
     target_x: i32,
     target_y: i32,
 ) {
     let (source_width, source_height) = source_area(source);
-    raster::blit_rgba(
+    let x = target_x.max(0);
+    let y = target_y.max(0);
+    let bounds = Clip::from_rect(
+        x,
+        y,
+        i32::try_from(source.width()).unwrap_or(i32::MAX),
+        i32::try_from(source.height()).unwrap_or(i32::MAX),
+    )
+    .zip(Clip::screen(target_width, target_height))
+    .and_then(|(frame, screen)| frame.intersect(screen));
+    let key = ("frame", revision, x, y, source.width(), source.height());
+    if paint::record_op(bounds, false, key) {
+        return;
+    }
+    let Some(area) = bounds.and_then(|bounds| paint::clip().intersect(bounds)) else {
+        return;
+    };
+    let Some(area) = clip_area(area) else {
+        return;
+    };
+    raster::blit_rgba_clipped(
         buffer,
         usize::try_from(target_width).unwrap_or_default(),
         usize::try_from(target_height).unwrap_or_default(),
@@ -2850,6 +3064,7 @@ fn blit_frame(
         source_height,
         usize::try_from(target_x.max(0)).unwrap_or_default(),
         usize::try_from(target_y.max(0)).unwrap_or_default(),
+        area,
     );
 }
 
@@ -3976,6 +4191,11 @@ fn pixelate_buffer_region(
     let right = right.min(i32::try_from(width).unwrap_or(i32::MAX));
     let bottom = bottom.min(i32::try_from(height).unwrap_or(i32::MAX));
     let block = block.max(2);
+    let bounds = Clip::from_edges(left, top, right, bottom);
+    let key = ("pixelate", left, top, right, bottom, block);
+    if paint::record_op(bounds, true, key) || !bounds.is_some_and(|b| b.intersects(paint::clip())) {
+        return;
+    }
     let stride = usize::try_from(width).unwrap_or_default();
     for block_y in (top..bottom).step_by(block as usize) {
         for block_x in (left..right).step_by(block as usize) {
@@ -4077,6 +4297,21 @@ fn draw_preview_line(
     color: Color,
     thickness: i32,
 ) {
+    let before = thickness.max(1) / 2;
+    let after = (thickness.max(1) - 1) / 2;
+    let bounds = Clip::from_edges(
+        x0.min(x1).saturating_sub(before),
+        y0.min(y1).saturating_sub(before),
+        x0.max(x1).saturating_add(after + 1),
+        y0.max(y1).saturating_add(after + 1),
+    );
+    let rgba = (color.red(), color.green(), color.blue(), color.alpha());
+    if paint::record_op(bounds, false, ("brush", x0, y0, x1, y1, rgba, thickness)) {
+        return;
+    }
+    let Some(clip) = bounds.and_then(|bounds| bounds.intersect(paint::clip())) else {
+        return;
+    };
     let dx = (x1 - x0).abs();
     let step_x = if x0 < x1 { 1 } else { -1 };
     let dy = -(y1 - y0).abs();
@@ -4084,7 +4319,7 @@ fn draw_preview_line(
     let mut error = dx + dy;
 
     loop {
-        blend_preview_brush(buffer, width, height, x0, y0, color, thickness);
+        blend_preview_brush(buffer, width, height, clip, x0, y0, color, thickness);
         if x0 == x1 && y0 == y1 {
             break;
         }
@@ -4105,6 +4340,7 @@ fn blend_preview_brush(
     buffer: &mut [u32],
     width: u32,
     height: u32,
+    clip: Clip,
     x: i32,
     y: i32,
     color: Color,
@@ -4114,7 +4350,13 @@ fn blend_preview_brush(
     let after = (thickness.max(1) - 1) / 2;
     for brush_y in y.saturating_sub(before)..=y.saturating_add(after) {
         for brush_x in x.saturating_sub(before)..=x.saturating_add(after) {
-            blend_preview_pixel(buffer, width, height, brush_x, brush_y, color);
+            if brush_x >= clip.left
+                && brush_x < clip.right
+                && brush_y >= clip.top
+                && brush_y < clip.bottom
+            {
+                blend_preview_pixel(buffer, width, height, brush_x, brush_y, color);
+            }
         }
     }
 }
@@ -4146,6 +4388,45 @@ fn blend_preview_pixel(buffer: &mut [u32], width: u32, height: u32, x: i32, y: i
     *destination = (red << 16) | (green << 8) | blue;
 }
 
+/// Antialiased UI text; see [rustshot::annotation::draw_text_bgrx].
+fn draw_text_bgrx(
+    buffer: &mut [u32],
+    width: u32,
+    height: u32,
+    position: Point,
+    text: &str,
+    color: Color,
+    size: f32,
+) {
+    let bounds = text_bgrx_bounds(position, text, size)
+        .and_then(|[left, top, right, bottom]| Clip::from_edges(left, top, right, bottom));
+    let rgba = (color.red(), color.green(), color.blue(), color.alpha());
+    let key = (
+        "text",
+        position.x().to_bits(),
+        position.y().to_bits(),
+        text,
+        rgba,
+        size.to_bits(),
+    );
+    if paint::record_op(bounds, false, key) {
+        return;
+    }
+    let Some(clip) = bounds.and_then(|bounds| bounds.intersect(paint::clip())) else {
+        return;
+    };
+    draw_text_bgrx_clipped(
+        buffer,
+        width,
+        height,
+        [clip.left, clip.top, clip.right, clip.bottom],
+        position,
+        text,
+        color,
+        size,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fill_rect(
     buffer: &mut [u32],
@@ -4157,9 +4438,18 @@ fn fill_rect(
     rect_height: i32,
     color: u32,
 ) {
-    if rect_width <= 0 || rect_height <= 0 {
+    let bounds = Clip::from_rect(x, y, rect_width, rect_height);
+    if paint::record_op(
+        bounds,
+        false,
+        ("fill", x, y, rect_width, rect_height, color),
+    ) {
         return;
     }
+    let Some(area) = bounds.and_then(|bounds| bounds.intersect(paint::clip())) else {
+        return;
+    };
+    let (x, y, rect_width, rect_height) = (area.left, area.top, area.width(), area.height());
     let width_usize = usize::try_from(width).unwrap_or_default();
     let x_start = usize::try_from(x.max(0)).unwrap_or_default();
     let y_start = usize::try_from(y.max(0)).unwrap_or_default();
@@ -4249,6 +4539,18 @@ fn draw_line(
     color: u32,
     thickness: i32,
 ) {
+    let radius = (thickness.max(1) - 1) / 2;
+    let bounds = Clip::from_edges(
+        x0.min(x1).saturating_sub(radius),
+        y0.min(y1).saturating_sub(radius),
+        x0.max(x1).saturating_add(radius + 1),
+        y0.max(y1).saturating_add(radius + 1),
+    );
+    let key = ("line", x0, y0, x1, y1, color, thickness);
+    if paint::record_op(bounds, false, key) || !bounds.is_some_and(|b| b.intersects(paint::clip()))
+    {
+        return;
+    }
     let dx = (x1 - x0).abs();
     let step_x = if x0 < x1 { 1 } else { -1 };
     let dy = -(y1 - y0).abs();
@@ -4293,6 +4595,18 @@ fn draw_text(
     color: u32,
     scale: i32,
 ) {
+    let characters = i32::try_from(text.chars().count()).unwrap_or(i32::MAX / 8);
+    let bounds = Clip::from_rect(
+        x,
+        y,
+        characters.saturating_mul(6).saturating_mul(scale),
+        scale.saturating_mul(7),
+    );
+    if paint::record_op(bounds, false, ("text5x7", x, y, text, color, scale))
+        || !bounds.is_some_and(|b| b.intersects(paint::clip()))
+    {
+        return;
+    }
     for character in text.chars() {
         let rows = glyph(character);
         for (row, bits) in rows.into_iter().enumerate() {
@@ -4411,6 +4725,7 @@ mod tests {
             ui_scale: 1.0,
             popup: None,
             region_changes: Vec::new(),
+            presentation_revision: 0,
         }
     }
 
@@ -5046,10 +5361,18 @@ mod tests {
             })
         );
         let mut expected = reference_dimmed(&source);
-        blit_frame(&mut expected, 40, 30, editor.presentation_frame(), 35, 26);
+        blit_frame(
+            &mut expected,
+            40,
+            30,
+            editor.presentation_frame(),
+            0,
+            35,
+            26,
+        );
         let mut actual = vec![0xdead_beef; 40 * 30];
         draw_dimmed_background(&mut actual, &source, covered);
-        blit_frame(&mut actual, 40, 30, editor.presentation_frame(), 35, 26);
+        blit_frame(&mut actual, 40, 30, editor.presentation_frame(), 0, 35, 26);
         assert_eq!(actual, expected);
     }
 
@@ -5420,5 +5743,478 @@ mod tests {
         assert!(editor.commit_active_gesture().expect("drag should commit"));
         assert!(editor.manipulation_base.is_none());
         assert!(editor.committed_preview.is_some());
+    }
+
+    /// Repaints like the overlay does and checks every frame against a full repaint.
+    struct RepaintHarness {
+        source: Frame,
+        width: u32,
+        height: u32,
+        scale: f64,
+        buffer: Vec<u32>,
+        ops: Option<Vec<paint::PaintOp>>,
+    }
+
+    impl RepaintHarness {
+        fn new(source: Frame, scale: f64) -> Self {
+            let (width, height) = (source.width(), source.height());
+            Self {
+                buffer: vec![0x00ab_cdef; (width * height) as usize],
+                source,
+                width,
+                height,
+                scale,
+                ops: None,
+            }
+        }
+
+        /// Renders one frame incrementally, asserts it equals a full repaint, and
+        /// returns the area that was repainted.
+        fn frame(
+            &mut self,
+            editor: &Editor,
+            hovered_button: Option<ToolbarButton>,
+            hovered_item: Option<PopupItem>,
+            step: &str,
+        ) -> paint::Damage {
+            let view = EditorView {
+                source: &self.source,
+                editor,
+                hovered_button,
+                hovered_item,
+                scale: self.scale,
+            };
+            let (ops, damage) = render_editor_frame(
+                &mut self.buffer,
+                self.width,
+                self.height,
+                &view,
+                self.ops.as_deref(),
+                Vec::new(),
+            );
+            self.ops = Some(ops);
+            let mut full = vec![0x0012_3456; self.buffer.len()];
+            render_editor_frame(&mut full, self.width, self.height, &view, None, Vec::new());
+            if let Some(index) = (0..full.len()).find(|index| full[*index] != self.buffer[*index]) {
+                let width = self.width as usize;
+                panic!(
+                    "at {}x, step {step:?}: pixel ({}, {}) is {:06x} after the incremental \
+                     repaint but {:06x} after a full one (damage {damage:?})",
+                    self.scale,
+                    index % width,
+                    index / width,
+                    self.buffer[index],
+                    full[index]
+                );
+            }
+            damage
+        }
+    }
+
+    fn area(damage: paint::Damage) -> i64 {
+        damage.area()
+    }
+
+    fn run_scripted_session(scale: f64) {
+        let source = noisy_frame(960, 600);
+        let screen = 960_i64 * 600;
+        let mut editor = test_editor();
+        editor.selection = PixelRect {
+            x: 50,
+            y: 40,
+            width: 240,
+            height: 150,
+        };
+        editor.frame = source
+            .crop(PhysicalRect::new(PhysicalPoint::new(50, 40), 240, 150).expect("crop rect"))
+            .expect("crop");
+        editor.ui_scale = scale;
+        assert!(
+            text_bgrx_bounds(Point::new(0.0, 0.0), "Hi", 14.0).is_some(),
+            "the UI font is missing, so text would go untested"
+        );
+        let mut harness = RepaintHarness::new(source.clone(), scale);
+        let mut frame =
+            |editor: &Editor, button, item, step: &str| harness.frame(editor, button, item, step);
+
+        assert_eq!(area(frame(&editor, None, None, "first frame")), screen);
+        assert!(frame(&editor, None, None, "nothing changed").is_empty());
+
+        // Toolbar hover and tooltips.
+        for (step, button) in [
+            ("hover a tool", Some(ToolbarButton::ALL[1])),
+            ("hover the next tool", Some(ToolbarButton::ALL[2])),
+            ("hover the color button", Some(ToolbarButton::ALL[15])),
+            ("leave the toolbar", None),
+        ] {
+            let damage = frame(&editor, button, None, step);
+            assert!(area(damage) * 4 < screen, "{step}: {damage:?}");
+        }
+
+        // A pen stroke only repaints around its newest segment.
+        for (tool, color) in [(Tool::Pen, PALETTE[0]), (Tool::Highlighter, PALETTE[3])] {
+            editor.tool = tool;
+            editor.color = color;
+            editor.gesture = Some(Gesture {
+                tool,
+                style: editor.style().expect("style"),
+                shape: GestureShape::Path(vec![Point::new(20.0, 30.0)]),
+            });
+            frame(&editor, None, None, "stroke starts");
+            for index in 1..12 {
+                let x = 20.0 + index as f32 * 15.0;
+                let y =
+                    30.0 + (index % 3) as f32 * 20.0 + if tool == Tool::Pen { 0.0 } else { 15.0 };
+                assert!(editor.update_gesture(Point::new(x, y)));
+                let damage = frame(&editor, None, None, "stroke grows");
+                let damage = damage.bounding().expect("a new segment repaints something");
+                assert!(
+                    damage.width() < 80 && damage.height() < 80,
+                    "{tool:?}: {damage:?}"
+                );
+            }
+            assert!(editor.commit_active_gesture().expect("commit stroke"));
+            frame(&editor, None, None, "stroke committed");
+        }
+
+        // Shape previews repaint the union of the old and new shape.
+        for tool in [
+            Tool::Rectangle,
+            Tool::Ellipse,
+            Tool::Arrow,
+            Tool::Redact,
+            Tool::Pixelate,
+        ] {
+            editor.tool = tool;
+            editor.gesture = Some(Gesture {
+                tool,
+                style: editor.style().expect("style"),
+                shape: GestureShape::Segment {
+                    start: Point::new(60.0, 20.0),
+                    current: Point::new(60.0, 20.0),
+                },
+            });
+            for (x, y) in [(90.0, 50.0), (130.0, 70.0), (110.0, 110.0), (70.0, 60.0)] {
+                editor.update_gesture(Point::new(x, y));
+                let damage = frame(&editor, None, None, "shape preview");
+                assert!(area(damage) * 3 < screen, "{tool:?}: {damage:?}");
+            }
+            assert!(editor.commit_active_gesture().expect("commit shape"));
+            frame(&editor, None, None, "shape committed");
+        }
+
+        // Select, move and resize an object (the rectangle at 60,20 .. 70,60).
+        editor.tool = Tool::Select;
+        assert!(editor
+            .begin_object_transform(Point::new(60.0, 40.0))
+            .expect("select"));
+        assert!(editor.selected.is_some());
+        frame(&editor, None, None, "drag starts");
+        for (x, y) in [(64.0, 44.0), (75.0, 52.0), (90.0, 47.0)] {
+            editor.update_gesture(Point::new(x, y));
+            frame(&editor, None, None, "object moves");
+        }
+        editor.commit_active_gesture().expect("commit move");
+        frame(&editor, None, None, "move committed");
+        let bounds = editor
+            .selected
+            .and_then(|index| editor.document.annotation(index))
+            .map(Annotation::bounds)
+            .expect("selected bounds");
+        editor
+            .begin_object_transform(Point::new(bounds.right(), bounds.bottom()))
+            .expect("resize starts");
+        for (dx, dy) in [(5.0, 3.0), (12.0, 9.0)] {
+            editor.update_gesture(Point::new(bounds.right() + dx, bounds.bottom() + dy));
+            frame(&editor, None, None, "object resizes");
+        }
+        editor.commit_active_gesture().expect("commit resize");
+        frame(&editor, None, None, "resize committed");
+
+        // Text and callout drafts while typing.
+        editor.text_draft = Some(TextDraft::new(
+            Point::new(30.0, 100.0),
+            None,
+            editor.color,
+            editor.text_size(),
+        ));
+        frame(&editor, None, None, "text draft opens");
+        for character in "Hi there".chars() {
+            editor
+                .text_draft
+                .as_mut()
+                .expect("draft")
+                .text
+                .push(character);
+            let damage = frame(&editor, None, None, "typing");
+            assert!(area(damage) * 4 < screen, "typing: {damage:?}");
+        }
+        editor.commit_text_draft().expect("commit text");
+        frame(&editor, None, None, "text committed");
+        editor.text_draft = Some(TextDraft::new(
+            Point::new(150.0, 90.0),
+            Some(Point::new(120.0, 60.0)),
+            PALETTE[5],
+            editor.text_size(),
+        ));
+        for character in "Note".chars() {
+            editor
+                .text_draft
+                .as_mut()
+                .expect("draft")
+                .text
+                .push(character);
+            frame(&editor, None, None, "typing a callout");
+        }
+        editor.escape().expect("discard the callout");
+        frame(&editor, None, None, "callout discarded");
+
+        // Color and width popups with hovered items.
+        for kind in [PopupKind::Color, PopupKind::Width] {
+            editor.toggle_popup(kind);
+            frame(&editor, None, None, "popup opens");
+            let layout = editor.popup_layout(960, 600, scale).expect("popup layout");
+            for item in layout.items().take(4) {
+                frame(&editor, None, Some(item), "popup item hovered");
+            }
+            editor.toggle_popup(kind);
+            frame(&editor, None, None, "popup closes");
+        }
+
+        // Resizing the capture region, then undo and redo.
+        editor.selected = None;
+        let corner = PixelPoint {
+            x: editor.selection.right(),
+            y: editor.selection.bottom(),
+        };
+        assert!(editor.begin_region_drag(corner, ResizeHandle::SouthEast));
+        frame(&editor, None, None, "region drag starts");
+        for (dx, dy) in [(6, 4), (20, 11), (35, 30), (-15, -10)] {
+            editor.update_crop(
+                PixelPoint {
+                    x: corner.x + dx,
+                    y: corner.y + dy,
+                },
+                960,
+                600,
+            );
+            frame(&editor, None, None, "region resizes");
+        }
+        assert!(editor.commit_crop(&source).expect("commit region"));
+        frame(&editor, None, None, "region committed");
+        for _ in 0..3 {
+            editor.undo(&source).expect("undo");
+            frame(&editor, None, None, "undo");
+        }
+        editor.redo(&source).expect("redo");
+        frame(&editor, None, None, "redo");
+    }
+
+    #[test]
+    fn incremental_editor_repaint_matches_a_full_repaint_at_1x() {
+        run_scripted_session(1.0);
+    }
+
+    #[test]
+    fn incremental_editor_repaint_matches_a_full_repaint_at_1_5x() {
+        run_scripted_session(1.5);
+    }
+
+    #[test]
+    fn incremental_editor_repaint_matches_a_full_repaint_at_2x() {
+        run_scripted_session(2.0);
+    }
+
+    /// Per-frame editor paint cost, full repaint (the previous behavior) against the
+    /// incremental repaint, for common interactions. Run with
+    /// \x60cargo test --release editor_frame_cost -- --ignored --nocapture\x60.
+    #[test]
+    #[ignore = "timing benchmark, run explicitly with --release"]
+    fn editor_frame_cost() {
+        type Setup = fn(&mut Editor);
+        type Step = fn(&mut Editor, usize) -> Option<ToolbarButton>;
+        fn start_pen(editor: &mut Editor) {
+            editor.tool = Tool::Pen;
+            editor.gesture = Some(Gesture {
+                tool: Tool::Pen,
+                style: editor.style().expect("style"),
+                shape: GestureShape::Path(vec![Point::new(40.0, 40.0)]),
+            });
+        }
+        let scenarios: [(&str, Setup, Step); 7] = [
+            (
+                "pen stroke, one new segment per frame",
+                start_pen,
+                |editor, frame| {
+                    let t = frame as f32;
+                    editor.update_gesture(Point::new(
+                        40.0 + t * 6.0,
+                        40.0 + (t * 0.3).sin() * 60.0 + 80.0,
+                    ));
+                    None
+                },
+            ),
+            (
+                "rectangle preview follows the pointer",
+                |editor| {
+                    editor.tool = Tool::Rectangle;
+                    editor.gesture = Some(Gesture {
+                        tool: Tool::Rectangle,
+                        style: editor.style().expect("style"),
+                        shape: GestureShape::Segment {
+                            start: Point::new(100.0, 100.0),
+                            current: Point::new(100.0, 100.0),
+                        },
+                    });
+                },
+                |editor, frame| {
+                    let t = frame as f32;
+                    editor.update_gesture(Point::new(200.0 + t * 3.0, 180.0 + t * 2.0));
+                    None
+                },
+            ),
+            (
+                "drag a selected object",
+                |editor| {
+                    editor.tool = Tool::Select;
+                    editor
+                        .begin_object_transform(Point::new(50.0, 70.0))
+                        .expect("object drag starts");
+                    assert!(editor.gesture.is_some(), "the benchmark drags an object");
+                },
+                |editor, frame| {
+                    let t = frame as f32;
+                    editor.update_gesture(Point::new(50.0 + t * 4.0, 70.0 + t * 2.0));
+                    None
+                },
+            ),
+            (
+                "toolbar hover moves between buttons",
+                |_| {},
+                |_, frame| Some(ToolbarButton::ALL[frame % 6]),
+            ),
+            (
+                "typing in a text draft",
+                |editor| {
+                    editor.text_draft = Some(TextDraft::new(
+                        Point::new(300.0, 200.0),
+                        None,
+                        editor.color,
+                        editor.text_size(),
+                    ));
+                },
+                |editor, frame| {
+                    let draft = editor.text_draft.as_mut().expect("draft");
+                    if draft.text.len() > 40 {
+                        draft.text.clear();
+                    }
+                    draft.text.push(char::from(b'a' + (frame % 26) as u8));
+                    None
+                },
+            ),
+            (
+                "resize the capture region",
+                |editor| {
+                    editor.tool = Tool::Select;
+                    let corner = PixelPoint {
+                        x: editor.selection.right(),
+                        y: editor.selection.bottom(),
+                    };
+                    assert!(editor.begin_region_drag(corner, ResizeHandle::SouthEast));
+                },
+                |editor, frame| {
+                    let offset = i32::try_from(frame).unwrap_or_default() * 3;
+                    let corner = PixelPoint {
+                        x: editor.selection.right() - 100 + offset,
+                        y: editor.selection.bottom() - 80 + offset / 2,
+                    };
+                    editor.update_crop(corner, u32::MAX, u32::MAX);
+                    None
+                },
+            ),
+            ("redraw with nothing changed", |_| {}, |_, _| None),
+        ];
+        const FRAMES: usize = 60;
+        let median = |samples: &mut Vec<f64>| {
+            samples.sort_by(f64::total_cmp);
+            samples[samples.len() / 2]
+        };
+        println!("| Resolution | Interaction | Full repaint (ms) | Incremental (ms) | Speedup |");
+        println!("|---|---|---:|---:|---:|");
+        for (label, width, height, scale) in
+            [("1080p", 1920_u32, 1080_u32, 1.0), ("4K", 3840, 2160, 2.0)]
+        {
+            let source = noisy_frame(width, height);
+            let selection = PixelRect {
+                x: i32::try_from(width / 5).expect("fits"),
+                y: i32::try_from(height / 5).expect("fits"),
+                width: width * 3 / 5,
+                height: height * 3 / 5,
+            };
+            for (name, setup, step) in scenarios {
+                let mut editor = test_editor();
+                editor.selection = selection;
+                editor.frame = source
+                    .crop(
+                        PhysicalRect::new(
+                            PhysicalPoint::new(selection.x, selection.y),
+                            selection.width,
+                            selection.height,
+                        )
+                        .expect("crop rect"),
+                    )
+                    .expect("crop");
+                editor.ui_scale = scale;
+                editor.document.add(
+                    Annotation::rectangle(
+                        Point::new(40.0, 60.0),
+                        Point::new(260.0, 200.0),
+                        StrokeStyle::default(),
+                    )
+                    .expect("rectangle"),
+                );
+                editor.refresh_committed_preview().expect("flatten");
+                setup(&mut editor);
+                let mut full_buffer = vec![0_u32; (width * height) as usize];
+                let mut buffer = vec![0_u32; (width * height) as usize];
+                let mut ops = None;
+                let (mut full_ms, mut incremental_ms) = (Vec::new(), Vec::new());
+                for frame in 0..=FRAMES {
+                    let hovered_button = step(&mut editor, frame);
+                    let view = EditorView {
+                        source: &source,
+                        editor: &editor,
+                        hovered_button,
+                        hovered_item: None,
+                        scale,
+                    };
+                    let started = std::time::Instant::now();
+                    paint_editor(&mut full_buffer, width, height, &view);
+                    let full = started.elapsed().as_secs_f64() * 1000.0;
+                    let started = std::time::Instant::now();
+                    let (new_ops, _) = render_editor_frame(
+                        &mut buffer,
+                        width,
+                        height,
+                        &view,
+                        ops.as_deref(),
+                        Vec::new(),
+                    );
+                    let incremental = started.elapsed().as_secs_f64() * 1000.0;
+                    ops = Some(new_ops);
+                    // The first frame is a full repaint in both cases.
+                    if frame > 0 {
+                        full_ms.push(full);
+                        incremental_ms.push(incremental);
+                    }
+                }
+                assert!(buffer == full_buffer, "{name}: incremental output differs");
+                let (full, incremental) = (median(&mut full_ms), median(&mut incremental_ms));
+                println!(
+                    "| {label} | {name} | {full:.2} | {incremental:.3} | {:.0}x |",
+                    full / incremental.max(1e-6)
+                );
+            }
+        }
     }
 }
