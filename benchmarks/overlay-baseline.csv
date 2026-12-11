@@ -1,0 +1,23 @@
+# Incremental repaint cost (ms per frame) of the ignored test editor_frame_cost on a GitHub windows-latest runner.
+# Compared by benchmarks/compare_overlay.py in the informational perf job. Refresh it from a perf run
+# after an intentional change: python benchmarks/compare_overlay.py --write rows.txt
+1080p,pen stroke, one new segment per frame,0.053
+1080p,rectangle preview follows the pointer,0.115
+1080p,drag a selected object,0.091
+1080p,toolbar hover moves between buttons,0.069
+1080p,typing in a text draft,0.057
+1080p,resize the capture region,0.191
+1080p,redraw with nothing changed,0.034
+1080p,selection: drag out a region, 4 px a frame,0.020
+1080p,selection: highlight jumps between two windows,0.492
+1080p,selection: move a region, 4 px a frame,0.030
+4K,pen stroke, one new segment per frame,0.066
+4K,rectangle preview follows the pointer,0.145
+4K,drag a selected object,0.124
+4K,toolbar hover moves between buttons,0.130
+4K,typing in a text draft,0.075
+4K,resize the capture region,0.603
+4K,redraw with nothing changed,0.045
+4K,selection: drag out a region, 4 px a frame,0.055
+4K,selection: highlight jumps between two windows,2.295
+4K,selection: move a region, 4 px a frame,0.095
