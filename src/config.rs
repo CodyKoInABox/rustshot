@@ -89,6 +89,10 @@ pub struct Config {
     /// has the default value so older releases can still read the file.
     #[serde(skip_serializing_if = "TrayLeftClick::is_default")]
     pub tray_left_click: TrayLeftClick,
+    /// Colour theme of Settings and the tray menu. Omitted from the file while it has the
+    /// default value (follow Windows) so older releases can still read the file.
+    #[serde(skip_serializing_if = "ThemeMode::is_default")]
+    pub theme: ThemeMode,
     /// Set once the first-run tray notification has been shown. Omitted from
     /// the file until then.
     #[serde(skip_serializing_if = "is_false")]
@@ -285,6 +289,7 @@ impl Default for Config {
             editor_color: RgbColor::default(),
             editor_stroke_width: 1,
             tray_left_click: TrayLeftClick::default(),
+            theme: ThemeMode::default(),
             first_run_tip_shown: false,
         }
     }
@@ -536,6 +541,23 @@ impl TrayLeftClick {
     }
 }
 
+/// Whether Settings and the tray menu follow the Windows app theme or stay light or dark.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    /// Follow the Windows "app mode" setting and update when it changes.
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Editor tool persisted between region-capture sessions.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -772,7 +794,7 @@ mod tests {
 
     use super::{
         Config, ConfigError, ConfigValidationError, EditorTool, MonitorScope, PngCompression,
-        RgbColor, ScreenshotFormat, Shortcut, TrayLeftClick,
+        RgbColor, ScreenshotFormat, Shortcut, ThemeMode, TrayLeftClick,
     };
 
     static TEST_DIRECTORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -916,6 +938,7 @@ mod tests {
             editor_color: RgbColor::new(12, 34, 56),
             editor_stroke_width: 3,
             tray_left_click: TrayLeftClick::Menu,
+            theme: ThemeMode::Dark,
             first_run_tip_shown: true,
         };
 
@@ -1000,6 +1023,30 @@ mod tests {
         assert!(decoded.region_all_displays);
         let decoded: Config = toml::from_str("").expect("empty file uses defaults");
         assert!(!decoded.region_all_displays);
+    }
+
+    #[test]
+    fn theme_follows_windows_by_default_and_is_only_written_when_changed() {
+        assert_eq!(Config::default().theme, ThemeMode::System);
+        let serialized = toml::to_string_pretty(&Config::default()).expect("serializes");
+        assert!(!serialized.contains("theme"), "{serialized}");
+
+        for (mode, text) in [(ThemeMode::Dark, "dark"), (ThemeMode::Light, "light")] {
+            let config = Config {
+                theme: mode,
+                ..Config::default()
+            };
+            let serialized = toml::to_string_pretty(&config).expect("serializes");
+            assert!(
+                serialized.contains(&format!("theme = \"{text}\"")),
+                "{serialized}"
+            );
+            let decoded: Config = toml::from_str(&serialized).expect("deserializes");
+            assert_eq!(decoded.theme, mode);
+        }
+        let decoded: Config = toml::from_str("theme = \"system\"").expect("explicit system");
+        assert_eq!(decoded.theme, ThemeMode::System);
+        assert!(toml::from_str::<Config>("theme = \"purple\"").is_err());
     }
 
     #[test]
