@@ -29,7 +29,7 @@ fontdue = "0.9"
 global-hotkey = "0.8"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 png = "0.18"
-rfd = "0.17"
+rfd = "0.18"
 simd-adler32 = "0.3"
 serde = { version = "1.0", features = ["derive"] }
 softbuffer = "0.4"
